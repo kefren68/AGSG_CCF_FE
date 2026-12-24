@@ -6,6 +6,8 @@
 #endif
 #include <vector>
 #include <string>
+#include <cstdlib>
+#include <ctime>
 #include <dirent.h>
 #include <algorithm>
 #include <fstream>
@@ -15,6 +17,7 @@
 #include <cstdio>
 #include <signal.h>
 #include <unistd.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -24,6 +27,7 @@
 #endif
 #include <iostream>
 #include <set>
+#include <climits>
 
 #include <atomic>
 #include <thread>
@@ -41,7 +45,7 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
-#define LAUNCHER_VERSION "1.4.8 Beta"
+#define LAUNCHER_VERSION "1.7 Stable"
 
 // --- STRUCTURES ---
 struct MenuItem {
@@ -104,6 +108,19 @@ std::string current_theme = "default"; // tema attivo
 
 // Impostazioni display (visibilità elementi HUD)
 bool show_wifi        = true;
+// Preferenza utente per il radio WiFi (tab SYSTEM) - persistita per
+// sopravvivere al riavvio, dato che lo script di boot della GSG riaccende
+// sempre il WiFi di suo, senza saperne nulla.
+bool wifi_radio_on    = true;
+// Finestra (ms di SDL_GetTicks, 0 = non attiva) entro cui il main loop
+// ricontrolla e rispegne il WiFi se torna acceso da solo. Necessaria perché
+// sulla GSG reale lo script che lancia questo launcher (S50ui) parte PRIMA
+// dello script che riaccende il WiFi (S66load_wifi_modules) - un singolo
+// spegnimento fatto all'avvio del launcher viene quindi quasi sempre
+// sovrascritto pochi istanti dopo da S66, indipendentemente da quanto
+// velocemente il launcher stesso si avvia.
+Uint32 wifi_off_enforce_until = 0;
+Uint32 wifi_off_next_check = 0;
 bool show_battery     = true;
 bool show_battery_percent = false;
 bool show_clock       = false;
@@ -116,16 +133,49 @@ bool show_help_bar    = true;
 bool show_system_logo = true;
 bool music_enabled    = true;
 bool show_gamelist_names = false;    // true = mostra nome da gamelist.xml invece del nome file ROM
+bool show_gamelist_both_names = false;   // true = mostra "nome gamelist (nome rom)" nella lista giochi
 bool show_gamesearch_names = true;   // true = mostra nome gamelist nella ricerca; false = mostra nome ROM
-int  home_mode        = 1;  // 0=disabilitato, 1=esci, 2=torna carousel, 3=torna carousel+Favorites
+bool show_gamesearch_both_names = false; // true = mostra "nome gamelist (nome rom)" nel menu ricerca
+std::map<std::string, int> names_per_view;   // names shown per list: key -> 1=ROM name, 2=game name, 3=both (saved in launcher_options.txt as "names:<key>=rom|game|both")
+std::set<std::string> auto_sort_off_systems;   // systems whose list follows the exact gamelist.xml order (auto sort OFF); saved as "autosort_off:<system>=1"
+bool favorites_auto_sort = true;     // true = i Favorites si ordinano da soli (A-Z o come scelto nel menu sort); false = ordine esatto di favorites.txt
+bool show_favorites_system_name = true; // true = aggiunge il nome del sistema al nome del gioco in FAVORITES (comportamento preesistente, ora disattivabile)
+int  home_mode        = 1;  // 0=disabilitato, 1=esci, 2=torna carousel, 3=torna carousel+Favorites, 4=avvia lo screensaver
+int  home_mode_opt    = -1; // scelta fatta dal tab OPTIONS (launcher_options.txt): -1 = mai scelta, vale extensions_cfg.txt (_home_mode)
 int  startup_volume     = -1; // -1=disabilitato, 0-100=percentuale volume da impostare all'avvio
 int  startup_brightness = -1; // -1=disabilitato, 10-100=percentuale luminosità da impostare all'avvio
 int  system_sort_order  =  0; // 0=nome sistema, 1=nome cartella, 2=custom (systems_order.xml)
 bool music_autoadvance = false; // true = alla fine di una traccia passa alla successiva
+bool music_shuffle = false; // true = l'auto-advance pesca da un ordine casuale (ogni traccia una volta prima di rimescolare)
 bool show_empty_systems = true; // false = nascondi sistemi senza ROM
 bool video_preview_enabled = true; // false = non mostrare video preview nella gamelist
 bool search_direct_enter  = false; // true = dalla ricerca sistemi entra nel sistema senza premere A
 bool search_direct_launch = false; // true = dalla ricerca giochi lancia il gioco senza premere A
+bool auto_check_updates   = true;  // false = non controllare aggiornamenti all'avvio (il controllo manuale da TOOLS resta sempre disponibile)
+bool screensaver_enabled = false;           // true = avvia lo screensaver dopo un periodo di inattività
+int  screensaver_wait_sec = 120;            // -1=OFF (gestito da screensaver_enabled), secondi di attesa
+int  screensaver_video_duration_sec = 20;   // secondi di riproduzione per ogni video prima di passare al successivo
+bool screensaver_launch_on_a = false;       // true = premendo A durante lo screensaver si lancia il gioco mostrato (invece di chiudere soltanto)
+bool screensaver_video_sound = true;       // false = i video dello screensaver partono senza audio (solo modalità Video)
+bool screensaver_show_info = true;          // true = mostra "Sistema - Nome gioco" sovraimpresso durante lo screensaver
+int  screensaver_media_mode = 0;            // 0=Video, 1=Screenshot, 2=Static (dark clock screen, dims backlight), 3=Blank (all black, backlight 0, power LED stays on) - se Video/Screenshot e la cartella preferita non ha nulla, si ricade sull'altra
+
+// true = serve il pool di video/screenshot (screensaver abilitato, oppure tasto HOME = screensaver)
+static inline bool screensaver_pool_wanted() { return (screensaver_enabled || home_mode == 4) && screensaver_media_mode < 2; }
+
+// Valori ciclabili per i timer dello screensaver (tab DISPLAY) - stesso stile
+// "cycle" già usato per startup_volume/startup_brightness, ma con step non lineari
+// (minuti/secondi "comodi") quindi tabellati invece che calcolati con un'aritmetica fissa.
+static const int screensaver_wait_vals[] = { -1, 60, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600 };
+static const int screensaver_wait_n = 11;
+static const int screensaver_dur_vals[] = { 10, 15, 20, 30, 45, 60, 90, 120, 180 };
+static const int screensaver_dur_n = 9;
+static int screensaver_cycle_val(const int* vals, int n, int cur, int dir) {
+    int idx = 0;
+    for (int i = 0; i < n; i++) if (vals[i] == cur) { idx = i; break; }
+    idx = (idx + dir + n) % n;
+    return vals[idx];
+}
 
 // --- CAROUSEL PRELOADER ---
 // g_count_mutex: protects game_count_cache (preload thread + main thread)
@@ -135,6 +185,17 @@ static std::mutex                          g_surf_mutex;
 static std::map<std::string, SDL_Surface*> g_surf_cache; // path → surface (nullptr = not found)
 static std::atomic<bool>                   g_preload_stop{false};
 static std::thread                         g_preload_th;
+
+// How many systems on each side of the current selection stay preloaded in
+// g_surf_cache - RAM for this cache used to scale with the TOTAL number of
+// configured systems (every bg/ + systems/ image preloaded at once,
+// decompressed, and never trimmed while browsing), which on a device with
+// many systems and limited RAM caused OOM crashes just from scrolling the
+// carousel (reported directly). Bounding it to a small window around the
+// current position instead keeps RAM use constant regardless of how many
+// systems are configured, while still preloading far enough ahead/behind
+// that fast scrolling never visibly pops in.
+static const int CAROUSEL_PRELOAD_MARGIN = 8;
 
 // HDMI detection
 bool hdmi_connected = false;
@@ -175,8 +236,174 @@ void load_hdmi_systems() {
     }
 }
 
-// Ritorna il percorso base del tema attivo: base_p + "themes/<current_theme>/"
-std::string theme_p() { return base_p + "themes/" + current_theme + "/"; }
+// ===================== PORTRAIT (vertical) MODE =====================
+// A theme "<name>_V" (e.g. GSG_V) is the vertical version of theme "<name>". Only the files it contains
+// override the main theme; everything else (images, fonts, sounds...) comes from the main theme: at run time
+// a merged folder of symlinks is built in /tmp and theme_p() points to it. The launcher then draws everything
+// upright on a 600x1024 canvas (an SDL render target) that is rotated 90 degrees clockwise when presented, for a
+// GSG physically turned 90 degrees COUNTER-clockwise. The built-in d-pad is remapped accordingly.
+// Key 8 cycles horizontal -> vertical -> vertical turned 180 degrees (presented rotated 270 degrees, for a GSG turned
+// 90 degrees clockwise, d-pad remapped the opposite way) -> horizontal.
+static int  g_orient_pref = 0;        // saved preference: the last orientation chosen (0 horizontal, 1 vertical, 2 vertical turned 180 degrees)
+static bool g_port_flip = false;      // vertical mode turned 180 degrees in effect
+static bool g_portrait = false;       // vertical mode in effect (pref + theme has a _V version + no HDMI)
+static bool g_port_active = false;    // currently rendering to the canvas (false while a game runs)
+static int  g_sw = 1024, g_sh = 600;  // size of the current drawing canvas
+static SDL_Texture* g_port_tex = nullptr;
+static std::string g_overlay_theme, g_overlay_path;
+#define PORT_FAKE_MARK 0x5A           // marks the fake joystick events the native (PC) build builds from the keyboard
+
+static bool launcher_dir_exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode); }
+static bool theme_has_v(const std::string& theme) {
+#ifdef _WIN32
+    (void)theme; return false;
+#else
+    return !theme.empty() && launcher_dir_exists(base_p + "themes/" + theme + "_V");
+#endif
+}
+#ifndef _WIN32
+static void port_rm_rf(const std::string& p) {
+    struct stat st;
+    if (lstat(p.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR* d = opendir(p.c_str());
+        if (d) { struct dirent* e; while ((e = readdir(d)) != NULL) { std::string n = e->d_name; if (n == "." || n == "..") continue; port_rm_rf(p + "/" + n); } closedir(d); }
+        rmdir(p.c_str());
+    } else unlink(p.c_str());
+}
+static std::string port_stem(const std::string& n) { size_t d = n.rfind('.'); std::string s = (d == std::string::npos || d == 0) ? n : n.substr(0, d); for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+// a = main theme folder, b = _V folder (both absolute), dst = folder to fill with symlinks
+static void port_merge(const std::string& a, const std::string& b, const std::string& dst) {
+    mkdir(dst.c_str(), 0755);
+    std::map<std::string, bool> ma, mb;
+    auto list = [](const std::string& d, std::map<std::string, bool>& m) {
+        DIR* dp = opendir(d.c_str()); if (!dp) return;
+        struct dirent* e; while ((e = readdir(dp)) != NULL) { std::string n = e->d_name; if (n == "." || n == "..") continue; m[n] = launcher_dir_exists(d + "/" + n); }
+        closedir(dp);
+    };
+    list(a, ma); list(b, mb);
+    std::set<std::string> v_stems; for (auto& kv : mb) if (!kv.second) v_stems.insert(port_stem(kv.first));
+    for (auto& kv : ma) {
+        const std::string& n = kv.first; auto ib = mb.find(n);
+        if (kv.second) {                                   // folder in the main theme
+            if (ib == mb.end()) symlink((a + "/" + n).c_str(), (dst + "/" + n).c_str());
+            else if (ib->second) port_merge(a + "/" + n, b + "/" + n, dst + "/" + n);
+            else symlink((b + "/" + n).c_str(), (dst + "/" + n).c_str());
+        } else {                                           // file in the main theme: dropped if _V has the same name or the same name with another extension (png/jpg)
+            if (ib != mb.end()) symlink((b + "/" + n).c_str(), (dst + "/" + n).c_str());
+            else if (v_stems.count(port_stem(n))) { /* overridden by a _V file with a different extension */ }
+            else symlink((a + "/" + n).c_str(), (dst + "/" + n).c_str());
+        }
+    }
+    for (auto& kv : mb) if (!ma.count(kv.first)) symlink((b + "/" + kv.first).c_str(), (dst + "/" + kv.first).c_str());
+}
+#endif
+// Builds /tmp/agsg_theme_v/<theme>/ (main theme + _V overrides). Leaves g_overlay_path empty on failure.
+static void portrait_build_overlay(const std::string& theme) {
+    g_overlay_theme = theme; g_overlay_path.clear();
+#ifndef _WIN32
+    char ra[PATH_MAX], rb[PATH_MAX];
+    if (!realpath((base_p + "themes/" + theme).c_str(), ra) || !realpath((base_p + "themes/" + theme + "_V").c_str(), rb)) return;
+    std::string root = "/tmp/agsg_theme_v";
+    mkdir(root.c_str(), 0777);
+    std::string dst = root + "/" + theme;
+    port_rm_rf(dst);
+    port_merge(ra, rb, dst);
+    if (launcher_dir_exists(dst)) g_overlay_path = dst + "/";
+#endif
+}
+
+// Path of the active theme: base_p + "themes/<current_theme>/" (or its vertical merge when vertical mode is on)
+std::string theme_p() {
+    if (g_portrait) {
+        if (g_overlay_theme != current_theme) portrait_build_overlay(current_theme);
+        if (!g_overlay_path.empty()) return g_overlay_path;
+    }
+    return base_p + "themes/" + current_theme + "/";
+}
+
+static inline int portrait_dpad(int b) {
+    if (g_port_flip) { switch (b) { case 30: return 29; case 32: return 30; case 31: return 32; case 29: return 31; } return b; }
+    switch (b) { case 29: return 30; case 30: return 32; case 32: return 31; case 31: return 29; }
+    return b;
+}
+static bool port_joy_is_builtin(SDL_JoystickID id) {
+    SDL_Joystick* j = SDL_JoystickFromInstanceID(id);
+    if (!j) return false;
+    const char* n = SDL_JoystickName(j); std::string s = n ? n : "";
+    for (auto& c : s) c = (char)tolower((unsigned char)c);
+    if (s.find("gpio") != std::string::npos || s.find("keys") != std::string::npos) return true;
+    return SDL_NumJoysticks() == 1;     // the only pad present is the GSG's own
+}
+// The real SDL calls are used inside these wrappers; every other call in the file goes through them (macros below).
+static void launcher_present(SDL_Renderer* r) {
+    if (g_port_active && g_port_tex) {
+        SDL_SetRenderTarget(r, nullptr);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255); SDL_RenderClear(r);
+        SDL_Rect dst = { (1024 - g_sw) / 2, (600 - g_sh) / 2, g_sw, g_sh };
+        SDL_RenderCopyEx(r, g_port_tex, nullptr, &dst, g_port_flip ? 270.0 : 90.0, nullptr, SDL_FLIP_NONE);
+        SDL_RenderPresent(r);
+        SDL_SetRenderTarget(r, g_port_tex);
+    } else SDL_RenderPresent(r);
+}
+static int launcher_get_logical(SDL_Renderer* r, int* w, int* h) {
+    if (g_port_active && g_port_tex) { if (w) *w = g_sw; if (h) *h = g_sh; return 0; }
+    SDL_RenderGetLogicalSize(r, w, h); return 0;
+}
+static int launcher_poll(SDL_Event* ev) {
+    int r = SDL_PollEvent(ev);
+    if (r && g_portrait && (ev->type == SDL_JOYBUTTONDOWN || ev->type == SDL_JOYBUTTONUP) && ev->jbutton.padding1 != PORT_FAKE_MARK) {
+        int b = ev->jbutton.button;
+        if (b >= 29 && b <= 32 && port_joy_is_builtin(ev->jbutton.which)) ev->jbutton.button = (Uint8)portrait_dpad(b);
+    }
+    return r;
+}
+#define SDL_RenderPresent(r)            launcher_present(r)
+#define SDL_RenderGetLogicalSize(r,w,h) launcher_get_logical(r,w,h)
+#define SDL_PollEvent(e)                launcher_poll(e)
+
+// Draws on the real screen (1024x600, landscape): for the loading image and while a game runs.
+static void portrait_suspend(SDL_Renderer* r) {
+    if (!g_port_active) return;
+    SDL_SetRenderTarget(r, nullptr); g_port_active = false;
+}
+// Back to the canvas (after a game).
+static void portrait_resume(SDL_Renderer* r) {
+    if (g_port_active || !g_portrait || !g_port_tex) return;
+    SDL_SetRenderTarget(r, g_port_tex); g_port_active = true;
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 255); SDL_RenderClear(r);
+}
+// Recomputes the effective orientation from the preference and the current theme; creates/destroys the canvas.
+// Returns true if the effective orientation changed.
+static bool portrait_apply(SDL_Renderer* r) {
+    bool want = g_orient_pref != 0 && !hdmi_connected && theme_has_v(current_theme);
+    g_port_flip = want && g_orient_pref == 2;
+    if (want == g_portrait) return false;
+    if (want) {
+        SDL_Texture* t = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_TARGET, 600, 1024);
+        if (!t) return false;
+        g_port_tex = t; g_portrait = true; g_sw = 600; g_sh = 1024; g_overlay_theme.clear();
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_NONE);
+        SDL_SetRenderTarget(r, t); g_port_active = true;
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255); SDL_RenderClear(r);
+    } else {
+        SDL_SetRenderTarget(r, nullptr); g_port_active = false;
+        if (g_port_tex) { SDL_DestroyTexture(g_port_tex); g_port_tex = nullptr; }
+        g_portrait = false; g_sw = 1024; g_sh = 600; g_overlay_theme.clear(); g_overlay_path.clear();
+    }
+    return true;
+}
+// Key LEDs of the launcher: the usual profile, plus the keypad 8 LED when the current theme has a vertical version (_V)
+// (key 8 is the horizontal/vertical switch, so its light tells that the switch is available).
+static void launcher_leds_profile() {
+#ifndef CROSS_PLATFORM
+    std::string cmd = "sh /mnt/sdcard/bin/manage_leds.sh -0 all -1 dpad,A,B,X,Y,1,3,7,9,L1,R1";
+    if (!hdmi_connected && theme_has_v(current_theme)) cmd += ",8";
+    cmd += " >/dev/null 2>&1";
+    system(cmd.c_str());
+#endif
+}
+// =====================================================================
 
 std::string get_system_fullname(const std::string& sys_name);
 
@@ -360,6 +587,7 @@ struct ThemeConfig {
     SDL_Color menu_box_bg           = { 30,  30,  50, 230};
     SDL_Color menu_box_border       = {100, 120, 200, 255};
     int       menu_tab_h            = 36;
+    int       menu_tab_font_size    = 22;   // theme.cfg [menu] tab_font_size: size of the tab labels (menu tabs and Sort/Filter tabs)
     SDL_Color menu_tab_active_bg    = { 80, 100, 180, 255};
     SDL_Color menu_tab_inactive_bg  = { 40,  40,  70, 255};
     SDL_Color menu_tab_border       = {100, 120, 200, 200};
@@ -611,6 +839,7 @@ ThemeConfig load_theme_config(const std::string& path) {
                 else if (key == "box_bg")            cfg.menu_box_bg = parse_color(val);
                 else if (key == "box_border")        cfg.menu_box_border = parse_color(val);
                 else if (key == "tab_h")             cfg.menu_tab_h = std::stoi(val);
+                else if (key == "tab_font_size")     cfg.menu_tab_font_size = std::max(8, std::min(60, std::stoi(val)));
                 else if (key == "tab_active_bg")     cfg.menu_tab_active_bg = parse_color(val);
                 else if (key == "tab_inactive_bg")   cfg.menu_tab_inactive_bg = parse_color(val);
                 else if (key == "tab_border")        cfg.menu_tab_border = parse_color(val);
@@ -687,11 +916,73 @@ static void apply_screen_brightness(int percent) {
     if (bf) bf << val << "\n";
 }
 
+// Reads the CURRENT backlight level as a percentage, so the Static
+// screensaver can dim it and restore the exact previous level on dismiss
+// (rather than guessing/hardcoding what it was before).
+static int read_screen_brightness_percent() {
+    const char* bl_path = "/sys/class/backlight/backlight";
+    char max_path[256], br_path[256];
+    snprintf(max_path, sizeof(max_path), "%s/max_brightness", bl_path);
+    snprintf(br_path,  sizeof(br_path),  "%s/brightness",     bl_path);
+    int max_val = 255, cur_val = 255;
+    { std::ifstream mf(max_path); if (mf) mf >> max_val; }
+    { std::ifstream cf(br_path); if (cf) cf >> cur_val; }
+    if (max_val <= 0) max_val = 255;
+    int pct = (cur_val * 100) / max_val;
+    return (pct < 0) ? 0 : (pct > 100 ? 100 : pct);
+}
+
+// Static screensaver: the real battery saving comes from dimming the
+// backlight and not decoding video/loading images while idle, not from the
+// screen content itself (LCD power draw is dominated by the backlight).
+static int g_pre_screensaver_brightness_pct = -1;
+static void screensaver_enter_static() {
+    if (g_pre_screensaver_brightness_pct < 0) g_pre_screensaver_brightness_pct = read_screen_brightness_percent();
+    apply_screen_brightness(10);
+}
+// Blank screensaver: everything black, backlight fully OFF (value 0, which
+// apply_screen_brightness() deliberately never writes), power LED kept lit.
+// screensaver_exit_static() restores the saved brightness for both modes.
+static void screensaver_enter_blank() {
+    if (g_pre_screensaver_brightness_pct < 0) g_pre_screensaver_brightness_pct = read_screen_brightness_percent();
+#ifndef CROSS_PLATFORM
+    { std::ofstream bf("/sys/class/backlight/backlight/brightness"); if (bf) bf << 0 << "\n"; }
+    // Power LED: untouched by manage_leds.sh (it only drives the key LEDs), but make
+    // sure it is lit - unless the charging blink thread owns it right now.
+    if (!led_blink_active.load()) { std::ofstream lf("/sys/class/leds/led_pwr/brightness"); if (lf) lf << 1 << "\n"; }
+#endif
+}
+static void screensaver_exit_static() {
+    if (g_pre_screensaver_brightness_pct >= 0) {
+        apply_screen_brightness(g_pre_screensaver_brightness_pct);
+        g_pre_screensaver_brightness_pct = -1;
+    }
+}
+
+// Button LEDs: turn them off while the screensaver is showing (another small
+// battery saving). In Static mode there's no game to launch, so everything
+// goes off; in Video/Screenshot mode, leave A lit if "A launches game" is on
+// (it's a live control in that case), otherwise off like Static.
+static void screensaver_leds_dim() {
+#ifndef CROSS_PLATFORM
+    if (screensaver_media_mode >= 2 || !screensaver_launch_on_a)
+        system("sh /mnt/sdcard/bin/manage_leds.sh -0 all >/dev/null 2>&1");
+    else
+        system("sh /mnt/sdcard/bin/manage_leds.sh -0 all -1 A >/dev/null 2>&1");
+#endif
+}
+static void screensaver_leds_restore() {
+#ifndef CROSS_PLATFORM
+    launcher_leds_profile();
+#endif
+}
+
 void save_options_settings() {
     std::ofstream f(base_p + "launcher_options.txt");
     if (!f) return;
     f << "theme="               <<  current_theme           << "\n";
     f << "show_wifi="             << (show_wifi             ? 1 : 0) << "\n";
+    f << "wifi_radio_on="         << (wifi_radio_on         ? 1 : 0) << "\n";
     f << "show_battery="          << (show_battery          ? 1 : 0) << "\n";
     f << "show_battery_percent="  << (show_battery_percent  ? 1 : 0) << "\n";
     f << "show_clock="            << (show_clock            ? 1 : 0) << "\n";
@@ -701,8 +992,13 @@ void save_options_settings() {
     f << "show_system_logo="      << (show_system_logo      ? 1 : 0) << "\n";
     f << "music_enabled="         << (music_enabled         ? 1 : 0) << "\n";
     f << "show_gamelist_names="   << (show_gamelist_names   ? 1 : 0) << "\n";
+    f << "show_gamelist_both_names="   << (show_gamelist_both_names   ? 1 : 0) << "\n";
     f << "show_gamesearch_names=" << (show_gamesearch_names ? 1 : 0) << "\n";
+    f << "show_gamesearch_both_names=" << (show_gamesearch_both_names ? 1 : 0) << "\n";
+    f << "show_favorites_system_name=" << (show_favorites_system_name ? 1 : 0) << "\n";
+    f << "favorites_auto_sort="   << (favorites_auto_sort   ? 1 : 0) << "\n";
     f << "music_autoadvance="     << (music_autoadvance     ? 1 : 0) << "\n";
+    f << "music_shuffle="         << (music_shuffle         ? 1 : 0) << "\n";
     f << "startup_volume="        << startup_volume        << "\n";
     f << "startup_brightness="    << startup_brightness    << "\n";
     f << "system_sort_order="     << system_sort_order     << "\n";
@@ -710,16 +1006,33 @@ void save_options_settings() {
     f << "video_preview_enabled=" << (video_preview_enabled ? 1 : 0) << "\n";
     f << "search_direct_enter="   << (search_direct_enter  ? 1 : 0) << "\n";
     f << "search_direct_launch="  << (search_direct_launch ? 1 : 0) << "\n";
+    f << "auto_check_updates="    << (auto_check_updates   ? 1 : 0) << "\n";
     f << "clock_format="          << clock_format          << "\n";
     f << "clock_tz_index="        << clock_tz_index        << "\n";
+    f << "screensaver_enabled="   << (screensaver_enabled  ? 1 : 0) << "\n";
+    f << "screensaver_wait_sec="  << screensaver_wait_sec  << "\n";
+    f << "screensaver_video_duration_sec=" << screensaver_video_duration_sec << "\n";
+    f << "screensaver_launch_on_a=" << (screensaver_launch_on_a ? 1 : 0) << "\n";
+    f << "screensaver_show_info=" << (screensaver_show_info ? 1 : 0) << "\n";
+    f << "screensaver_video_sound=" << (screensaver_video_sound ? 1 : 0) << "\n";
+    f << "orientation=" << g_orient_pref << "\n";
+    f << "screensaver_media_mode=" << screensaver_media_mode << "\n";
+    if (home_mode_opt >= 0) f << "home_mode=" << home_mode_opt << "\n";
+    for (const auto& n : auto_sort_off_systems) f << "autosort_off:" << n << "=1\n";
+    for (const auto& kv : names_per_view)
+        f << "names:" << kv.first << "=" << (kv.second == 1 ? "rom" : kv.second == 2 ? "game" : "both") << "\n";
 }
 void load_options_settings() {
     std::ifstream f(base_p + "launcher_options.txt");
     if (!f) return;
     std::string line;
+    names_per_view.clear();
+    auto_sort_off_systems.clear();
     while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if      (line.rfind("theme=",                 0) == 0) { std::string v = line.substr(6); if (!v.empty()) current_theme = v; }
         else if (line.rfind("show_wifi=",             0) == 0) show_wifi             = line.substr(10) != "0";
+        else if (line.rfind("wifi_radio_on=",         0) == 0) wifi_radio_on         = line.substr(14) != "0";
         else if (line.rfind("show_battery_percent=",  0) == 0) show_battery_percent  = line.substr(20) != "0";
         else if (line.rfind("show_battery=",          0) == 0) show_battery          = line.substr(13) != "0";
         else if (line.rfind("show_clock=",            0) == 0) show_clock            = line.substr(11) != "0";
@@ -729,8 +1042,13 @@ void load_options_settings() {
         else if (line.rfind("show_system_logo=",      0) == 0) show_system_logo      = line.substr(16) != "0";
         else if (line.rfind("music_enabled=",         0) == 0) music_enabled         = line.substr(14) != "0";
         else if (line.rfind("show_gamelist_names=",   0) == 0) show_gamelist_names   = line.substr(20) != "0";
+        else if (line.rfind("show_gamelist_both_names=",   0) == 0) show_gamelist_both_names   = line.substr(25) != "0";
         else if (line.rfind("show_gamesearch_names=", 0) == 0) show_gamesearch_names = line.substr(22) != "0";
+        else if (line.rfind("show_gamesearch_both_names=", 0) == 0) show_gamesearch_both_names = line.substr(27) != "0";
+        else if (line.rfind("show_favorites_system_name=", 0) == 0) show_favorites_system_name = line.substr(27) != "0";
+        else if (line.rfind("favorites_auto_sort=",   0) == 0) favorites_auto_sort   = line.substr(20) != "0";
         else if (line.rfind("music_autoadvance=",     0) == 0) music_autoadvance     = line.substr(18) != "0";
+        else if (line.rfind("music_shuffle=",         0) == 0) music_shuffle         = line.substr(14) != "0";
         else if (line.rfind("startup_volume=",        0) == 0) {
             try { int v = std::stoi(line.substr(15)); startup_volume = (v >= 0 && v <= 100) ? v : -1; } catch (...) {}
         }
@@ -744,11 +1062,48 @@ void load_options_settings() {
         else if (line.rfind("video_preview_enabled=", 0) == 0) video_preview_enabled = line.substr(22) != "0";
         else if (line.rfind("search_direct_enter=",   0) == 0) search_direct_enter   = line.substr(20) != "0";
         else if (line.rfind("search_direct_launch=",  0) == 0) search_direct_launch  = line.substr(21) != "0";
+        else if (line.rfind("auto_check_updates=",    0) == 0) auto_check_updates    = line.substr(19) != "0";
         else if (line.rfind("clock_format=",          0) == 0) {
             try { int v = std::stoi(line.substr(13)); clock_format   = (v == 0 || v == 1) ? v : 0; } catch (...) {}
         }
         else if (line.rfind("clock_tz_index=",        0) == 0) {
             try { int v = std::stoi(line.substr(15)); clock_tz_index = (v >= 0 && v < clock_tz_count) ? v : 0; } catch (...) {}
+        }
+        else if (line.rfind("screensaver_enabled=",   0) == 0) screensaver_enabled = line.substr(20) != "0";
+        else if (line.rfind("screensaver_wait_sec=",  0) == 0) {
+            try {
+                int v = std::stoi(line.substr(21));
+                screensaver_wait_sec = -1;
+                for (int i = 0; i < screensaver_wait_n; i++) if (screensaver_wait_vals[i] == v) { screensaver_wait_sec = v; break; }
+            } catch (...) {}
+        }
+        else if (line.rfind("screensaver_video_duration_sec=", 0) == 0) {
+            try {
+                int v = std::stoi(line.substr(31));
+                for (int i = 0; i < screensaver_dur_n; i++) if (screensaver_dur_vals[i] == v) { screensaver_video_duration_sec = v; break; }
+            } catch (...) {}
+        }
+        else if (line.rfind("screensaver_launch_on_a=", 0) == 0) screensaver_launch_on_a = line.substr(24) != "0";
+        else if (line.rfind("screensaver_show_info=", 0) == 0) screensaver_show_info = line.substr(22) != "0";
+        else if (line.rfind("home_mode=", 0) == 0) {
+            try { int v = std::stoi(line.substr(10)); if (v >= 0 && v <= 4) { home_mode_opt = v; home_mode = v; } } catch (...) {}
+        }
+        else if (line.rfind("screensaver_video_sound=", 0) == 0) screensaver_video_sound = line.substr(24) != "0";
+        else if (line.rfind("orientation=", 0) == 0) { int o = atoi(line.substr(12).c_str()); g_orient_pref = (o >= 1 && o <= 2) ? o : 0; }
+        else if (line.rfind("screensaver_media_mode=", 0) == 0) {
+            try { int v = std::stoi(line.substr(23)); screensaver_media_mode = (v >= 0 && v <= 3) ? v : 0; } catch (...) {}
+        }
+        else if (line.rfind("autosort_off:", 0) == 0) {   // autosort_off:<system>=1
+            size_t eq = line.rfind('=');
+            if (eq != std::string::npos && eq > 13 && line.substr(eq + 1) != "0") auto_sort_off_systems.insert(line.substr(13, eq - 13));
+        }
+        else if (line.rfind("names:", 0) == 0) {       // names:<list key>=rom|game|both (the value never contains '=', the key might)
+            size_t eq = line.rfind('=');
+            if (eq != std::string::npos && eq > 6) {
+                std::string v = line.substr(eq + 1);
+                int m = (v == "rom") ? 1 : (v == "game") ? 2 : (v == "both") ? 3 : 0;
+                if (m) names_per_view[line.substr(6, eq - 6)] = m;
+            }
         }
     }
 }
@@ -805,6 +1160,8 @@ static void sf_add_to_node(SuperFolderNode& node, const std::vector<std::string>
 }
 
 std::string find_file_ignore_case(const std::string& folder, const std::string& filename); // forward declaration
+void build_screensaver_pool_async(); // forward declaration
+extern std::string gamelist_roms_base; // forward declaration (defined later, used by build_screensaver_pool_async)
 
 void load_superfolders() {
     superfolder_roots.clear();
@@ -920,6 +1277,62 @@ SDL_Texture* load_texture_png_jpg(SDL_Renderer* renderer, const std::string& pat
     return t;
 }
 
+// Shows <system folder>/loading.png (or .jpg), else the default <base>/loading.jpg (skipped if the system folder has a "noloading" file), as the last frame before an emulator starts: the window stays up
+// while a slow core boots, so the image stays on screen until the emulator takes over. It is fitted to the
+// logical screen on black, drawn twice (both back buffers) and freed at once, so it costs no memory while the game runs.
+static bool g_loading_shown = false;   // the loading image is on screen: blank the display as soon as the game ends
+static bool g_loading_native = false;  // the system runs a native GSG game (Atari Recharged, Balls of Steel, TI-99): it draws on the same display, so the launcher must NOT blank its window while the game runs
+static void blank_if_loading(SDL_Renderer* renderer) { if (!g_loading_shown) return; for (int i = 0; i < 2; i++) { SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255); SDL_RenderClear(renderer); SDL_RenderPresent(renderer); } }
+static void portrait_suspend(SDL_Renderer* r);
+static void show_loading_image(SDL_Renderer* renderer, const std::string& sys_dir) {
+    portrait_suspend(renderer); // vertical mode: the loading image and the game use the real (landscape) screen
+    SDL_Texture* t = load_texture_png_jpg(renderer, sys_dir + "/loading");
+    if (!t) t = load_texture_png_jpg(renderer, sys_dir + "/Loading");
+    // No loading image of its own: fall back to the default <base>/loading.(png|jpg), unless the system folder
+    // contains an empty file named "noloading" (for systems where the loading image causes a black screen).
+    if (!t && access((sys_dir + "/noloading").c_str(), F_OK) != 0) t = load_texture_png_jpg(renderer, base_p + "loading");
+    if (!t) return;
+    { std::string sn = sys_dir.substr(sys_dir.find_last_of('/') == std::string::npos ? 0 : sys_dir.find_last_of('/') + 1); { std::string t2; for (char ch : sn) if (isalnum((unsigned char)ch)) t2 += (char)tolower((unsigned char)ch); sn = t2; }
+      g_loading_native = (sn == "atarirecharged" || sn == "ballsofsteel" || sn == "ti99sim" || sn == "ti99"); }
+    int w = 0, h = 0, lw = 0, lh = 0; SDL_QueryTexture(t, nullptr, nullptr, &w, &h); SDL_RenderGetLogicalSize(renderer, &lw, &lh); if (lw <= 0 || lh <= 0) { lw = 1024; lh = 600; }
+    if (w > 0 && h > 0) {
+        float sc = std::min((float)lw / w, (float)lh / h); SDL_Rect dst; dst.w = std::max(1, (int)(w * sc)); dst.h = std::max(1, (int)(h * sc)); dst.x = (lw - dst.w) / 2; dst.y = (lh - dst.h) / 2;
+        for (int i = 0; i < 2; i++) { SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255); SDL_RenderClear(renderer); SDL_RenderCopy(renderer, t, nullptr, &dst); SDL_RenderPresent(renderer); }
+        g_loading_shown = true;
+    }
+    SDL_DestroyTexture(t);
+}
+
+// Runs the launch command. If the loading image is on screen, the game is started with fork/exec instead of system() and,
+// after LOADING_BLANK_AFTER_MS (the game is up by then), the launcher blanks its own window to black while the game is in
+// front, so that no stale loading frame is left behind when the game exits.
+#define LOADING_BLANK_AFTER_MS 6000
+void pads_refresh_cfg_for_launch();
+static void run_game_cmd_inner(SDL_Renderer* renderer, const std::string& cmd) {
+    pads_refresh_cfg_for_launch(); // player order set in TOOLS > Connected Controllers
+    if (!g_loading_shown) { system(cmd.c_str()); return; }
+    pid_t pid = fork();
+    if (pid < 0) { system(cmd.c_str()); return; }
+    if (pid == 0) { execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr); _exit(127); }
+    Uint32 t0 = SDL_GetTicks(); bool blanked = false;
+    for (;;) {
+        int st = 0; pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno != EINTR)) break;
+        if (!blanked && !g_loading_native && SDL_GetTicks() - t0 >= LOADING_BLANK_AFTER_MS) { blank_if_loading(renderer); blanked = true; }
+        usleep(50000);
+    }
+}
+
+// The boot script leaves the USB key mode it sets for the game (13 when a GSP joystick is connected) active when the game exits, and in
+// that mode the Select button of the GSG and of the wireless gamepads does not work in the launcher. Put back the mode the launcher
+// was running with (the one launcher.sh set) as soon as the game is over.
+static int read_usb_keymode() { std::ifstream f("/sys/devices/platform/usb_control/key_mode"); int v = -1; if (f) f >> v; return v; }
+static void run_game_cmd(SDL_Renderer* renderer, const std::string& cmd) {
+    int km_before = read_usb_keymode();
+    run_game_cmd_inner(renderer, cmd);
+    if (km_before >= 0 && read_usb_keymode() != km_before) { std::ofstream f("/sys/devices/platform/usb_control/key_mode"); if (f) f << km_before << "\n"; }
+}
+
 // --- Surface cache helpers (for carousel preloader) ---
 // Thread-safe: load and cache a surface. IMG_Load is thread-safe.
 // Returns the cached SDL_Surface* (don't free it — owned by the cache).
@@ -961,6 +1374,72 @@ static void clear_surface_cache() {
     g_surf_cache.clear();
 }
 
+// Lowercased filename (no extension) of a cache path - every g_surf_cache
+// key is "<theme>/<bg|systems|controllers>/<item name>.<ext>", found via a
+// case-insensitive search (see find_file_ignore_case), so comparing by this
+// basename - instead of trying to rebuild the exact resolved path - is what
+// lets trimming recognize an entry as belonging to a given item regardless
+// of which of those 3 folders it came from or what case its filename used.
+static std::string surf_cache_key_basename(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos) base = base.substr(0, dot);
+    std::transform(base.begin(), base.end(), base.begin(), ::tolower);
+    return base;
+}
+
+// Names (lowercased) of the items within CAROUSEL_PRELOAD_MARGIN of
+// `selected`, wrapping around the list - the window that must stay
+// preloaded/cached.
+static std::set<std::string> carousel_window_lower_names(const std::vector<MenuItem>& items, int selected) {
+    std::set<std::string> names;
+    names.insert("default");
+    int n = (int)items.size();
+    if (n == 0) return names;
+    int span = std::min(n, CAROUSEL_PRELOAD_MARGIN * 2 + 1);
+    for (int k = 0; k < span; k++) {
+        int idx = ((selected - CAROUSEL_PRELOAD_MARGIN + k) % n + n) % n;
+        std::string lname = items[idx].name;
+        std::transform(lname.begin(), lname.end(), lname.begin(), ::tolower);
+        names.insert(lname);
+    }
+    return names;
+}
+
+// Frees every cached surface that doesn't belong to an item within the
+// current preload window, so RAM stays bounded to a handful of systems'
+// worth of images no matter how many are configured in total. Called on
+// every carousel selection change (see update_carousel_textures).
+static void trim_surface_cache_to_window(const std::vector<MenuItem>& items, int selected) {
+    if (items.empty()) return;
+    std::set<std::string> keep = carousel_window_lower_names(items, selected);
+    std::lock_guard<std::mutex> lk(g_surf_mutex);
+    for (auto it = g_surf_cache.begin(); it != g_surf_cache.end(); ) {
+        if (keep.count(surf_cache_key_basename(it->first))) { ++it; continue; }
+        if (it->second) SDL_FreeSurface(it->second);
+        it = g_surf_cache.erase(it);
+    }
+}
+
+// Real-system names (excludes virtual entries, same filter as
+// preload_sys_names) within the preload window around `selected` - used to
+// scope the background preloader's image phase instead of loading every
+// configured system's art up front.
+static std::vector<std::string> carousel_window_names(const std::vector<MenuItem>& items, int selected) {
+    std::vector<std::string> out;
+    int n = (int)items.size();
+    if (n == 0) return out;
+    int span = std::min(n, CAROUSEL_PRELOAD_MARGIN * 2 + 1);
+    for (int k = 0; k < span; k++) {
+        int idx = ((selected - CAROUSEL_PRELOAD_MARGIN + k) % n + n) % n;
+        const MenuItem& it = items[idx];
+        if (it.is_superfolder || it.is_collection || it.name == "FAVORITES" || it.name == "LAST PLAYED") continue;
+        out.push_back(it.name);
+    }
+    return out;
+}
+
 // Stop and join the preload thread (idempotent).
 static void preload_stop_join() {
     g_preload_stop.store(true);
@@ -998,6 +1477,17 @@ std::string find_file_ignore_case(const std::string& folder, const std::string& 
     return "";
 }
 
+// Picture of a folder shown in the game list as its screenshot: <folder>/folder.png (or .jpg/.jpeg, any letter case).
+// Returns "" if the folder has none. Only these exact names count (a folder.txt is not an image).
+static std::string find_folder_image(const std::string& dir_path) {
+    static const char* names[] = { "folder.png", "folder.jpg", "folder.jpeg" };
+    for (const char* n : names) {
+        std::string f = find_file_ignore_case(dir_path, n);
+        if (!f.empty()) return f;
+    }
+    return "";
+}
+
 std::string find_font_path() {
     const std::string font_folder = theme_p() + "fonts";
     std::vector<std::string> candidates = {"font.ttf", "font.otf"};
@@ -1026,6 +1516,8 @@ std::string find_font_path() {
 
 // --- TEXT RENDERING (TTF + bitmap fallback) ---
 std::map<int, TTF_Font*> font_cache;
+// Font for the tab labels of the menus: size from theme.cfg [menu] tab_font_size (22 by default); falls back to `fallback`.
+static TTF_Font* menu_tab_font(const std::string& font_path, TTF_Font* fallback);
 SDL_Texture* font_tex = nullptr;
 SDL_Texture* tex_star_filled = nullptr;
 SDL_Texture* tex_star_empty  = nullptr;
@@ -1309,7 +1801,10 @@ std::vector<std::string> scan_themes() {
     while ((e = readdir(d)) != NULL) {
         std::string name = e->d_name;
         if (name == "." || name == "..") continue;
-        if (e->d_type == DT_DIR) themes.push_back(name);
+        if (e->d_type == DT_DIR) {
+            if (name.size() > 2 && name.compare(name.size() - 2, 2, "_V") == 0 && launcher_dir_exists(theme_dir + "/" + name.substr(0, name.size() - 2))) continue; // vertical version of another theme: not listed
+            themes.push_back(name);
+        }
     }
     closedir(d);
     std::sort(themes.begin(), themes.end());
@@ -1320,8 +1815,18 @@ std::vector<std::string> scan_themes() {
 void load_systems_desc();
 std::string get_system_fullname(const std::string& sys_name);
 // Forward declarations for the SD card update system (defined after show_sort_filter_menu)
-void run_update_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex, bool silent_if_none);
-void run_two_gamepad_patch_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+void run_update_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex, bool silent_if_none, int retries = 1, int retry_delay_ms = 0);
+void run_mame_hotkey_patch_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+void run_view_user_guide_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+void run_joypads_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+void run_file_manager_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+void run_restore_backup_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+void run_wifi_toggle_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+void run_wifi_network_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+void run_retroachievements_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex);
+static bool sys_wifi_is_on();
+static std::string sys_wifi_current_ssid();
+static std::string retroarch_get_cfg_value(const std::string& key);
 
 // Forward declarations for audio (defined later in the file)
 extern SoundSample s_click, s_enter, s_back, s_fav;
@@ -1333,6 +1838,13 @@ extern int music_track_index;
 void stop_music();
 void start_music(const std::string& path);
 
+static TTF_Font* menu_tab_font(const std::string& font_path, TTF_Font* fallback) {
+    int sz = theme_cfg.menu_tab_font_size;
+    if (font_cache.find(sz) == font_cache.end()) font_cache[sz] = ttf_open_font(font_path, sz);
+    TTF_Font* f = font_cache.count(sz) ? font_cache[sz] : nullptr;
+    return f ? f : fallback;
+}
+
 // Apre la finestra di selezione tema.
 // Tasti: su/giù scorrono, A applica, B/SELECT annulla.
 // Ritorna true se il tema è stato cambiato.
@@ -1341,7 +1853,8 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                          SDL_Texture** dev_prev, SDL_Texture** dev_next,
                          SDL_Texture** list_bg_tex,
                          SDL_Texture** ctrl_cur,
-                         const std::vector<MenuItem>& carousel_items, int carousel_sel) {
+                         const std::vector<MenuItem>& carousel_items, int carousel_sel,
+                         bool* out_refresh_systems = nullptr) {
     std::vector<std::string> themes = scan_themes();
     if (themes.empty()) return false;
 
@@ -1352,9 +1865,9 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
     TTF_Font* f18 = font_cache.count(18) ? font_cache[18] : nullptr;
     TTF_Font* f22 = font_cache.count(22) ? font_cache[22] : nullptr;
 
-    int tab = 0; // 0 = TEMA, 1 = DISPLAY, 2 = OPTIONS, 3 = INFO, 4 = TOOLS
+    int tab = 0; // 0 = TEMA, 1 = DISPLAY, 2 = OPTIONS, 3 = SYSTEM, 4 = TOOLS, 5 = INFO
     int tools_sel = 0;
-    const int tools_count = 2; // "Check for Updates", "Download 2-Gamepad Patch"
+    const int tools_count = 7; // "Check for Updates", "Download Mame Hotkey Patch", "Refresh System List", "View User Guide", "File Manager", "Connected Controllers", "Restore Custom Settings from Backup"
 
     // Posizione del tema corrente nella lista
     int sel = 0;
@@ -1373,8 +1886,9 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
         {"Show system name (carousel)", &show_system_name},
         {"Show help bar",               &show_help_bar},
         {"Show system logo (list)",     &show_system_logo},
+        {"Screensaver enabled",         &screensaver_enabled},
     };
-    const int disp_count = 10; // 8 bool + 2 cycle (clock format, timezone)
+    const int disp_count = 13; // 9 bool + 2 cycle (clock format, timezone) + 2 cycle (screensaver wait, screensaver video duration)
     int disp_sel = 0, disp_scroll = 0;
 
     // Voci tab OPTIONS
@@ -1382,17 +1896,40 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
     struct OptItem { const char* label; bool* flag; };
     OptItem opt_items[] = {
         {"Show game names (list)",   &show_gamelist_names},
+        {"Show ROM+game name (list)",   &show_gamelist_both_names},
         {"Show game names (search)", &show_gamesearch_names},
+        {"Show ROM+game name (search)", &show_gamesearch_both_names},
+        {"Show system in favorites", &show_favorites_system_name},
         {"Music in carousel",        &music_enabled},
         {"Music auto-advance",       &music_autoadvance},
+        {"Music shuffle",            &music_shuffle},
         {"Video preview",            &video_preview_enabled},
         {"Search: open system",      &search_direct_enter},
         {"Search: launch game",      &search_direct_launch},
+        {"Screensaver: A launches game", &screensaver_launch_on_a},
+        {"Screensaver: show game info", &screensaver_show_info},
+        {"Screensaver: video sound", &screensaver_video_sound},
     };
-    const int opt_bool_count = 7;
-    const int opt_count = 11; // 7 bool + 1 int (volume) + 1 int (brightness) + 1 int (sort order) + 1 bool (empty systems)
+    const int opt_bool_count = 14;
+    const int opt_count = 18; // 14 bool + 1 int (screensaver media mode) + 1 int (sort order) + 1 bool (empty systems) + 1 int (HOME button). Startup volume, Screen brightness and Auto-check for updates moved to SYSTEM.
     int opt_sel = 0, opt_scroll = 0;
     const int max_menu_visible = 10; // max righe visibili in ogni tab (DISPLAY, OPTIONS)
+
+    // --- TAB SYSTEM: WiFi radio toggle + current network status/actions ---
+    // Unlike the DISPLAY/OPTIONS rows above, these don't flip a stored
+    // preference bool - "WiFi" runs real start/stop commands against the
+    // live radio, and "Network" opens the scan/connect flow, so they're
+    // handled as plain indexed actions rather than an OptItem[] array.
+    // "IP Address" (index 2 in the render layout, see sys_visual_row below)
+    // is a read-only info row, NOT part of sys_sel/sys_count - it's skipped
+    // entirely by navigation, same as it was when it lived alone below the
+    // selectable rows.
+    int sys_sel = 0, sys_scroll = 0;
+    const int sys_count = 6; // 0: WiFi on/off, 1: Network, 2: Startup volume, 3: Screen brightness, 4: Auto-check for updates, 5: RetroAchievements
+    Uint32 sys_wifi_next_refresh = 0;
+    bool sys_wifi_on_cached = false;
+    std::string sys_wifi_ssid_cached;
+    std::string sys_ra_username_cached;
 
     SDL_Texture* preview_tex = nullptr;
     std::string preview_theme = "";
@@ -1489,13 +2026,14 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
     // (not per-frame) and never shrinks below the theme's configured width.
     int menu_box_w_adaptive = theme_cfg.menu_box_w;
     {
-        static const char* tab_labels_measure[] = {"THEME", "DISPLAY", "OPTIONS", "INFO", "TOOLS"};
-        const int n_tabs_measure = 5;
+        static const char* tab_labels_measure[] = {"THEME", "DISPLAY", "OPTIONS", "SYSTEM", "TOOLS", "INFO"};
+        const int n_tabs_measure = 6;
         int max_label_w = 0;
-        if (f22) {
+        TTF_Font* f_tab_m = menu_tab_font(font_path, f22);
+        if (f_tab_m) {
             for (int ti = 0; ti < n_tabs_measure; ti++) {
                 int tw = 0, th = 0;
-                if (ttf_size_utf8(f22, tab_labels_measure[ti], &tw, &th) == 0)
+                if (ttf_size_utf8(f_tab_m, tab_labels_measure[ti], &tw, &th) == 0)
                     max_label_w = std::max(max_label_w, tw);
             }
         }
@@ -1519,8 +2057,8 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                 if (SDL_GetTicks() < next_input) continue;
                 int btn = ev.jbutton.button;
                 // L1 (btn 2) → prev tab,  R1 (btn 5) → next tab
-                if (btn == 2) { tab = (tab + 4) % 5; play_sound(s_click); next_input = SDL_GetTicks() + 200; }
-                else if (btn == 5) { tab = (tab + 1) % 5; play_sound(s_click); next_input = SDL_GetTicks() + 200; }
+                if (btn == 2) { tab = (tab + 5) % 6; play_sound(s_click); next_input = SDL_GetTicks() + 200; }
+                else if (btn == 5) { tab = (tab + 1) % 6; play_sound(s_click); next_input = SDL_GetTicks() + 200; }
                 else if (tab == 0) {
                     if (btn == 29 || btn == 30) {
                         sel = (sel - 1 + (int)themes.size()) % (int)themes.size();
@@ -1535,6 +2073,8 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                     } else if (btn == 1) { // A: applica tema
                         play_sound(s_enter);
                         current_theme = themes[sel];
+                        portrait_apply(renderer); // vertical mode follows the new theme (it only applies if it has a _V version)
+                        launcher_leds_profile();  // key 8 LED on only if the new theme has a _V version
                         save_options_settings();
                         img_p = theme_p() + "images/"; // Update image path to new theme
                         theme_cfg = load_theme_config(theme_p() + "theme.cfg"); // Reload layout config for new theme
@@ -1563,23 +2103,35 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                         if (disp_sel >= disp_scroll + max_menu_visible) disp_scroll = disp_sel - max_menu_visible + 1;
                         play_sound(s_click);
                         next_input = SDL_GetTicks() + 150;
-                    } else if (btn == 1 || ((disp_sel == 4 || disp_sel == 5) && btn == 31)) { // A o RIGHT sui cycle items
+                    } else if (btn == 1 || ((disp_sel == 4 || disp_sel == 5 || disp_sel == 11 || disp_sel == 12) && btn == 31)) { // A o RIGHT sui cycle items
                         if (disp_sel == 4) {
                             clock_format = (clock_format + 1) % 2;
                         } else if (disp_sel == 5) {
                             clock_tz_index = (clock_tz_index + 1) % clock_tz_count;
+                        } else if (disp_sel == 11) {
+                            screensaver_wait_sec = screensaver_cycle_val(screensaver_wait_vals, screensaver_wait_n, screensaver_wait_sec, 1);
+                        } else if (disp_sel == 12) {
+                            screensaver_video_duration_sec = screensaver_cycle_val(screensaver_dur_vals, screensaver_dur_n, screensaver_video_duration_sec, 1);
                         } else {
                             bool* flag = (disp_sel < 4) ? disp_items[disp_sel].flag : disp_items[disp_sel - 2].flag;
                             *flag = !*flag;
+                            // Appena abilitato: avvia subito la scansione dei video in
+                            // background (altrimenti il pool resterebbe vuoto fino al
+                            // prossimo riavvio del launcher).
+                            if (flag == &screensaver_enabled && screensaver_enabled && screensaver_media_mode < 2) build_screensaver_pool_async();
                         }
                         play_sound(s_click);
                         save_options_settings();
                         next_input = SDL_GetTicks() + 200;
-                    } else if ((disp_sel == 4 || disp_sel == 5) && btn == 28) { // LEFT sui cycle items: cicla indietro
+                    } else if ((disp_sel == 4 || disp_sel == 5 || disp_sel == 11 || disp_sel == 12) && btn == 28) { // LEFT sui cycle items: cicla indietro
                         if (disp_sel == 4) {
                             clock_format = (clock_format + 1) % 2;
                         } else if (disp_sel == 5) {
                             clock_tz_index = (clock_tz_index - 1 + clock_tz_count) % clock_tz_count;
+                        } else if (disp_sel == 11) {
+                            screensaver_wait_sec = screensaver_cycle_val(screensaver_wait_vals, screensaver_wait_n, screensaver_wait_sec, -1);
+                        } else if (disp_sel == 12) {
+                            screensaver_video_duration_sec = screensaver_cycle_val(screensaver_dur_vals, screensaver_dur_n, screensaver_video_duration_sec, -1);
                         }
                         play_sound(s_click);
                         save_options_settings();
@@ -1607,31 +2159,63 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                                 else
                                     stop_music();
                             }
-                        } else if (opt_sel == opt_bool_count) { // startup_volume: cycle OFF→5→10→...→100→OFF
-                            if (startup_volume < 0) startup_volume = 5;
-                            else if (startup_volume >= 100) startup_volume = -1;
-                            else startup_volume += 5;
-                        } else if (opt_sel == opt_bool_count + 1) { // startup_brightness: cycle OFF→10→20→...→100→OFF
-                            if (startup_brightness < 0) startup_brightness = 10;
-                            else if (startup_brightness >= 100) startup_brightness = -1;
-                            else startup_brightness += 10;
-                            if (startup_brightness > 0) apply_screen_brightness(startup_brightness);
-                        } else if (opt_sel == opt_bool_count + 2) { // system_sort_order: cycle 0→1→2→0
+                        } else if (opt_sel == opt_bool_count) { // screensaver_media_mode: cycle Video->Screenshot->Static->Blank, re-scan in background (not needed for Static/Blank)
+                            screensaver_media_mode = (screensaver_media_mode + 1) % 4;
+                            if (screensaver_pool_wanted()) build_screensaver_pool_async();
+                        } else if (opt_sel == opt_bool_count + 1) { // system_sort_order: cycle 0→1→2→0
                             system_sort_order = (system_sort_order + 1) % 3;
                             changed = true;
                             open = false;
-                        } else { // display empty systems: toggle + rebuild carousel
+                        } else if (opt_sel == opt_bool_count + 2) { // display empty systems: toggle + rebuild carousel
                             show_empty_systems = !show_empty_systems;
                             changed = true;
                             open = false;
+                        } else { // HOME button function: 0 Disabled, 1 Exit, 2 Back, 3 Favorites, 4 Screensaver
+                            home_mode = (home_mode + 1) % 5;
+                            home_mode_opt = home_mode;
+                            if (home_mode == 4 && screensaver_pool_wanted()) build_screensaver_pool_async();
                         }
                         play_sound(s_click);
                         save_options_settings();
                         next_input = SDL_GetTicks() + 200;
                     } else if (btn == 3 || btn == 6) { play_sound(s_back); open = false; }
-                } else if (tab == 3) { // INFO (read-only)
-                    if (btn == 3 || btn == 6) { play_sound(s_back); open = false; }
-                } else { // tab == 4: TOOLS
+                } else if (tab == 3) { // SYSTEM
+                    if (btn == 29 || btn == 30) {
+                        sys_sel = (sys_sel - 1 + sys_count) % sys_count;
+                        play_sound(s_click);
+                        next_input = SDL_GetTicks() + 150;
+                    } else if (btn == 32 || btn == 31) {
+                        sys_sel = (sys_sel + 1) % sys_count;
+                        play_sound(s_click);
+                        next_input = SDL_GetTicks() + 150;
+                    } else if (btn == 1) { // A
+                        play_sound(s_enter);
+                        if (sys_sel == 0) {
+                            run_wifi_toggle_flow(renderer, font_path, *bg_cur);
+                            sys_wifi_next_refresh = 0; // force an immediate status re-read next frame
+                        } else if (sys_sel == 1) {
+                            run_wifi_network_flow(renderer, font_path, *bg_cur);
+                            sys_wifi_next_refresh = 0;
+                        } else if (sys_sel == 2) { // startup_volume: cycle OFF→5→10→...→100→OFF
+                            if (startup_volume < 0) startup_volume = 5;
+                            else if (startup_volume >= 100) startup_volume = -1;
+                            else startup_volume += 5;
+                            save_options_settings();
+                        } else if (sys_sel == 3) { // startup_brightness: cycle OFF→10→20→...→100→OFF
+                            if (startup_brightness < 0) startup_brightness = 10;
+                            else if (startup_brightness >= 100) startup_brightness = -1;
+                            else startup_brightness += 10;
+                            if (startup_brightness > 0) apply_screen_brightness(startup_brightness);
+                            save_options_settings();
+                        } else if (sys_sel == 4) { // auto-check for updates: simple toggle, no carousel rebuild needed
+                            auto_check_updates = !auto_check_updates;
+                            save_options_settings();
+                        } else { // RetroAchievements: username + password
+                            run_retroachievements_flow(renderer, font_path, *bg_cur);
+                        }
+                        next_input = SDL_GetTicks() + 300;
+                    } else if (btn == 3 || btn == 6) { play_sound(s_back); open = false; }
+                } else if (tab == 4) { // TOOLS
                     if (btn == 29 || btn == 30) {
                         tools_sel = (tools_sel - 1 + tools_count) % tools_count;
                         play_sound(s_click);
@@ -1644,10 +2228,23 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                         play_sound(s_enter);
                         if (tools_sel == 0)
                             run_update_flow(renderer, font_path, *bg_cur, false);
+                        else if (tools_sel == 1)
+                            run_mame_hotkey_patch_flow(renderer, font_path, *bg_cur);
+                        else if (tools_sel == 2) { // Refresh System List: rescan roms folder, close menu, caller rebuilds carousel
+                            if (out_refresh_systems) *out_refresh_systems = true;
+                            open = false;
+                        } else if (tools_sel == 3)
+                            run_view_user_guide_flow(renderer, font_path, *bg_cur);
+                        else if (tools_sel == 4)
+                            run_file_manager_flow(renderer, font_path, *bg_cur);
+                        else if (tools_sel == 5)
+                            run_joypads_flow(renderer, font_path, *bg_cur);
                         else
-                            run_two_gamepad_patch_flow(renderer, font_path, *bg_cur);
+                            run_restore_backup_flow(renderer, font_path, *bg_cur);
                         next_input = SDL_GetTicks() + 300;
                     } else if (btn == 3 || btn == 6) { play_sound(s_back); open = false; }
+                } else { // tab == 5: INFO (read-only)
+                    if (btn == 3 || btn == 6) { play_sound(s_back); open = false; }
                 }
             }
             if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) open = false;
@@ -1702,18 +2299,19 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
 
         // --- TAB BAR ---
         int tab_h = theme_cfg.menu_tab_h;
-        int tab_w = bw / 5;
-        const char* tab_labels[] = {"THEME", "DISPLAY", "OPTIONS", "INFO", "TOOLS"};
-        for (int ti = 0; ti < 5; ti++) {
+        int tab_w = bw / 6;
+        const char* tab_labels[] = {"THEME", "DISPLAY", "OPTIONS", "SYSTEM", "TOOLS", "INFO"};
+        for (int ti = 0; ti < 6; ti++) {
             SDL_Rect tr = {bx + ti * tab_w, by, tab_w, tab_h};
             if (ti == tab) SDL_SetRenderDrawColor(renderer, theme_cfg.menu_tab_active_bg.r,   theme_cfg.menu_tab_active_bg.g,   theme_cfg.menu_tab_active_bg.b,   theme_cfg.menu_tab_active_bg.a);
             else           SDL_SetRenderDrawColor(renderer, theme_cfg.menu_tab_inactive_bg.r, theme_cfg.menu_tab_inactive_bg.g, theme_cfg.menu_tab_inactive_bg.b, theme_cfg.menu_tab_inactive_bg.a);
             SDL_RenderFillRect(renderer, &tr);
             SDL_SetRenderDrawColor(renderer, theme_cfg.menu_tab_border.r, theme_cfg.menu_tab_border.g, theme_cfg.menu_tab_border.b, theme_cfg.menu_tab_border.a);
             SDL_RenderDrawRect(renderer, &tr);
-            if (f22) {
+            TTF_Font* f_tab = menu_tab_font(font_path, f22);
+            if (f_tab) {
                 SDL_Color tc = (ti == tab) ? theme_cfg.menu_tab_label_active : theme_cfg.menu_tab_label_normal;
-                SDL_Surface* s = ttf_render_text_blended(f22, tab_labels[ti], tc);
+                SDL_Surface* s = ttf_render_text_blended(f_tab, tab_labels[ti], tc);
                 if (s) {
                     SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
                     if (t) {
@@ -1809,11 +2407,14 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                     SDL_RenderFillRect(renderer, &hl);
                 }
                 SDL_Color lc = (i == disp_sel) ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
-                // Ordine: 0-3 bool, 4=Time format, 5=Timezone, 6-9 bool (disp_items[i-2])
-                const char* row_label = (i < 4)  ? disp_items[i].label
-                                      : (i == 4) ? "Time format"
-                                      : (i == 5) ? "Timezone"
-                                      :             disp_items[i - 2].label;
+                // Ordine: 0-3 bool, 4=Time format, 5=Timezone, 6-10 bool (disp_items[i-2]),
+                // 11=Screensaver wait, 12=Screensaver video duration
+                const char* row_label = (i < 4)   ? disp_items[i].label
+                                      : (i == 4)   ? "Time format"
+                                      : (i == 5)   ? "Timezone"
+                                      : (i == 11)  ? "Screensaver wait time"
+                                      : (i == 12)  ? "Screensaver video duration"
+                                      :              disp_items[i - 2].label;
                 if (f22) {
                     SDL_Surface* s = ttf_render_text_blended(f22, row_label, lc);
                     if (s) {
@@ -1837,6 +2438,14 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                     const char* tz = clock_tz_name(clock_tz_index);
                     const char* slash = strrchr(tz, '/');
                     badge_str_s = slash ? (slash + 1) : tz;
+                } else if (i == 11) {
+                    badge_col = (screensaver_wait_sec < 0) ? theme_cfg.menu_badge_off : theme_cfg.menu_badge_on;
+                    if (screensaver_wait_sec < 0) badge_str_s = "OFF";
+                    else if (screensaver_wait_sec < 60) badge_str_s = std::to_string(screensaver_wait_sec) + "s";
+                    else badge_str_s = std::to_string(screensaver_wait_sec / 60) + "min";
+                } else if (i == 12) {
+                    badge_col = theme_cfg.menu_badge_on;
+                    badge_str_s = std::to_string(screensaver_video_duration_sec) + "s";
                 } else {
                     bool* flag = (i < 4) ? disp_items[i].flag : disp_items[i - 2].flag;
                     bool val = *flag;
@@ -1896,10 +2505,10 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                     SDL_RenderFillRect(renderer, &hl);
                 }
                 const char* item_label = (i < opt_bool_count) ? opt_items[i].label
-                                        : (i == opt_bool_count)     ? "Startup volume"
-                                        : (i == opt_bool_count + 1) ? "Screen brightness"
-                                        : (i == opt_bool_count + 2) ? "System sort order"
-                                        : "Display empty systems";
+                                        : (i == opt_bool_count)     ? "Screensaver media"
+                                        : (i == opt_bool_count + 1) ? "System sort order"
+                                        : (i == opt_bool_count + 2) ? "Display empty systems"
+                                        : "HOME button";
                 SDL_Color lc = (i == opt_sel) ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
                 if (f22) {
                     SDL_Surface* s = ttf_render_text_blended(f22, item_label, lc);
@@ -1921,18 +2530,19 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                     badge_str = val ? "ON" : "OFF";
                     badge_col = val ? theme_cfg.menu_badge_on : theme_cfg.menu_badge_off;
                 } else if (i == opt_bool_count) {
-                    if (startup_volume < 0) { badge_str = "OFF"; badge_col = theme_cfg.menu_badge_off; }
-                    else { badge_str = std::to_string(startup_volume) + "%"; badge_col = theme_cfg.menu_badge_on; }
+                    badge_str = (screensaver_media_mode == 0) ? "Video" : (screensaver_media_mode == 1) ? "Screenshot" : (screensaver_media_mode == 2) ? "Static" : "Blank";
+                    badge_col = theme_cfg.menu_badge_on;
                 } else if (i == opt_bool_count + 1) {
-                    if (startup_brightness < 0) { badge_str = "OFF"; badge_col = theme_cfg.menu_badge_off; }
-                    else { badge_str = std::to_string(startup_brightness) + "%"; badge_col = theme_cfg.menu_badge_on; }
-                } else if (i == opt_bool_count + 2) {
                     const char* sort_labels[] = { "By name", "By folder", "Custom" };
                     badge_str = sort_labels[system_sort_order];
                     badge_col = theme_cfg.menu_badge_on;
-                } else {
+                } else if (i == opt_bool_count + 2) {
                     badge_str = show_empty_systems ? "ON" : "OFF";
                     badge_col = show_empty_systems ? theme_cfg.menu_badge_on : theme_cfg.menu_badge_off;
+                } else {
+                    static const char* home_labels[] = { "Disabled", "Exit", "Back", "Favorites", "Screensaver" };
+                    badge_str = home_labels[(home_mode >= 0 && home_mode <= 4) ? home_mode : 1];
+                    badge_col = (home_mode == 0) ? theme_cfg.menu_badge_off : theme_cfg.menu_badge_on;
                 }
                 if (f22) {
                     SDL_Surface* s = ttf_render_text_blended(f22, badge_str.c_str(), badge_col);
@@ -1974,7 +2584,145 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                     SDL_FreeSurface(s);
                 }
             }
-        } else if (tab == 3) { // INFO
+        } else if (tab == 3) { // SYSTEM
+            if (SDL_GetTicks() >= sys_wifi_next_refresh) {
+                sys_wifi_on_cached = sys_wifi_is_on();
+                sys_wifi_ssid_cached = sys_wifi_on_cached ? sys_wifi_current_ssid() : "";
+                sys_ra_username_cached = retroarch_get_cfg_value("cheevos_username");
+                sys_wifi_next_refresh = SDL_GetTicks() + 3000;
+            }
+            if (SDL_GetTicks() >= sysinfo_next_refresh) refresh_sysinfo();
+            int row_h = theme_cfg.menu_disp_row_h;
+            int start_y = cont_y + 20;
+            // IP Address sits at visual row 2 (between Network and Startup
+            // volume) but isn't part of sys_sel/sys_count, so every
+            // selectable index from 2 onward is pushed down one row to make
+            // room for it.
+            auto sys_visual_row = [](int i) { return (i < 2) ? i : i + 1; };
+            for (int i = 0; i < sys_count; i++) {
+                int ry = start_y + sys_visual_row(i) * row_h;
+                if (i == sys_sel) {
+                    SDL_Rect hl = {bx + 8, ry - 4, bw - 16, row_h - 4};
+                    SDL_SetRenderDrawColor(renderer, theme_cfg.menu_highlight.r, theme_cfg.menu_highlight.g, theme_cfg.menu_highlight.b, theme_cfg.menu_highlight.a);
+                    SDL_RenderFillRect(renderer, &hl);
+                }
+                const char* item_label = (i == 0) ? "WiFi"
+                                        : (i == 1) ? "Network"
+                                        : (i == 2) ? "Startup volume"
+                                        : (i == 3) ? "Screen brightness"
+                                        : (i == 4) ? "Auto-check for updates"
+                                        : "RetroAchievements";
+                SDL_Color lc = (i == sys_sel) ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
+                if (f22) {
+                    SDL_Surface* s = ttf_render_text_blended(f22, item_label, lc);
+                    if (s) {
+                        SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                        if (t) {
+                            SDL_Rect tlr = {bx + 20, ry + row_h/2 - s->h/2, s->w, s->h};
+                            SDL_RenderCopy(renderer, t, NULL, &tlr);
+                            SDL_DestroyTexture(t);
+                        }
+                        SDL_FreeSurface(s);
+                    }
+                }
+                std::string badge_str;
+                SDL_Color badge_col;
+                if (i == 0) {
+                    badge_str = sys_wifi_on_cached ? "ON" : "OFF";
+                    badge_col = sys_wifi_on_cached ? theme_cfg.menu_badge_on : theme_cfg.menu_badge_off;
+                } else if (i == 1) {
+                    if (!sys_wifi_on_cached) { badge_str = "WiFi off"; badge_col = theme_cfg.menu_badge_off; }
+                    else if (!sys_wifi_ssid_cached.empty()) { badge_str = sys_wifi_ssid_cached; badge_col = theme_cfg.menu_badge_on; }
+                    else { badge_str = "Not connected"; badge_col = theme_cfg.menu_badge_off; }
+                } else if (i == 2) {
+                    if (startup_volume < 0) { badge_str = "OFF"; badge_col = theme_cfg.menu_badge_off; }
+                    else { badge_str = std::to_string(startup_volume) + "%"; badge_col = theme_cfg.menu_badge_on; }
+                } else if (i == 3) {
+                    if (startup_brightness < 0) { badge_str = "OFF"; badge_col = theme_cfg.menu_badge_off; }
+                    else { badge_str = std::to_string(startup_brightness) + "%"; badge_col = theme_cfg.menu_badge_on; }
+                } else if (i == 4) {
+                    badge_str = auto_check_updates ? "ON" : "OFF";
+                    badge_col = auto_check_updates ? theme_cfg.menu_badge_on : theme_cfg.menu_badge_off;
+                } else {
+                    if (sys_ra_username_cached.empty()) { badge_str = "Not set"; badge_col = theme_cfg.menu_badge_off; }
+                    else { badge_str = sys_ra_username_cached; badge_col = theme_cfg.menu_badge_on; }
+                }
+                if (f22) {
+                    SDL_Surface* s = ttf_render_text_blended(f22, badge_str.c_str(), badge_col);
+                    if (s) {
+                        SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                        if (t) {
+                            SDL_Rect tlr = {bx + bw - s->w - 20, ry + row_h/2 - s->h/2, s->w, s->h};
+                            SDL_RenderCopy(renderer, t, NULL, &tlr);
+                            SDL_DestroyTexture(t);
+                        }
+                        SDL_FreeSurface(s);
+                    }
+                }
+            }
+            // IP Address: plain info row at visual row 2 (between Network
+            // and Startup volume), not part of the selectable sys_count
+            // list - nothing to toggle or open.
+            {
+                int ry = start_y + 2 * row_h;
+                std::string ip_str = sysinfo.ip.empty() ? "N/A" : sysinfo.ip;
+                if (f22) {
+                    SDL_Surface* s = ttf_render_text_blended(f22, "IP Address", theme_cfg.menu_item_normal);
+                    if (s) {
+                        SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                        if (t) { SDL_Rect r = {bx+20, ry+row_h/2-s->h/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                        SDL_FreeSurface(s);
+                    }
+                    s = ttf_render_text_blended(f22, ip_str.c_str(), theme_cfg.menu_badge_on);
+                    if (s) {
+                        SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                        if (t) { SDL_Rect r = {bx+bw-s->w-20, ry+row_h/2-s->h/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                        SDL_FreeSurface(s);
+                    }
+                }
+            }
+            if (f18) {
+                SDL_Surface* s = ttf_render_text_blended(f18, "[A] Toggle/Open  [B] Close  [L1/R1] Tab", theme_cfg.menu_hint);
+                if (s) {
+                    SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                    if (t) {
+                        SDL_Rect tlr = {bx + bw/2 - s->w/2, by + bh + 6, s->w, s->h};
+                        SDL_RenderCopy(renderer, t, NULL, &tlr);
+                        SDL_DestroyTexture(t);
+                    }
+                    SDL_FreeSurface(s);
+                }
+            }
+        } else if (tab == 4) { // TOOLS
+            int row_h = theme_cfg.menu_disp_row_h;
+            int start_y = cont_y + 20;
+            const char* tool_labels[] = { "Check for Updates", "Download Mame Hotkey Patch", "Refresh System List", "View User Guide", "File Manager", "Connected Controllers", "Restore Custom Settings from Backup" };
+            for (int i = 0; i < tools_count; i++) {
+                int ry = start_y + i * row_h;
+                if (i == tools_sel) {
+                    SDL_Rect hl = {bx + 8, ry - 4, bw - 16, row_h - 4};
+                    SDL_SetRenderDrawColor(renderer, theme_cfg.menu_highlight.r, theme_cfg.menu_highlight.g, theme_cfg.menu_highlight.b, theme_cfg.menu_highlight.a);
+                    SDL_RenderFillRect(renderer, &hl);
+                }
+                SDL_Color lc = (i == tools_sel) ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
+                if (f22) {
+                    SDL_Surface* s = ttf_render_text_blended(f22, tool_labels[i], lc);
+                    if (s) {
+                        SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                        if (t) { SDL_Rect r = {bx+20, ry+row_h/2-s->h/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                        SDL_FreeSurface(s);
+                    }
+                }
+            }
+            if (f18) {
+                SDL_Surface* s = ttf_render_text_blended(f18, "[A] Run  [B] Close  [L1/R1] Tab", theme_cfg.menu_hint);
+                if (s) {
+                    SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                    if (t) { SDL_Rect r = {bx+bw/2-s->w/2, by+bh+6, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                    SDL_FreeSurface(s);
+                }
+            }
+        } else { // tab == 5: INFO
             // Refresh every 5 seconds
             if (SDL_GetTicks() >= sysinfo_next_refresh) refresh_sysinfo();
 
@@ -1983,12 +2731,10 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
             std::pair<const char*, std::string> info_rows[] = {
                 {"Launcher",    LAUNCHER_VERSION},
                 {"SD Card",     sysinfo.sd_card_version},
-                {"IP Address",  sysinfo.ip.empty()   ? "N/A" : sysinfo.ip},
-                {"WiFi SSID",   sysinfo.ssid.empty() ? "N/A" : sysinfo.ssid},
                 {"SD Total",    sysinfo.sd_total},
                 {"SD Free",     sysinfo.sd_free},
                 {"Battery",     sysinfo.battery_level + " (" + sysinfo.battery_status + ")"},
-                {"RAM",         sysinfo.ram_free},
+                {"RAM Free",    sysinfo.ram_free},
                 {"Uptime",      sysinfo.uptime},
             };
             for (auto& row : info_rows) {
@@ -2012,35 +2758,6 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
             }
             if (f18) {
                 SDL_Surface* s = ttf_render_text_blended(f18, "[B] Close  [L1/R1] Tab", theme_cfg.menu_hint);
-                if (s) {
-                    SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
-                    if (t) { SDL_Rect r = {bx+bw/2-s->w/2, by+bh+6, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
-                    SDL_FreeSurface(s);
-                }
-            }
-        } else { // tab == 4: TOOLS
-            int row_h = theme_cfg.menu_disp_row_h;
-            int start_y = cont_y + 20;
-            const char* tool_labels[] = { "Check for Updates", "Download 2-Gamepad Patch" };
-            for (int i = 0; i < tools_count; i++) {
-                int ry = start_y + i * row_h;
-                if (i == tools_sel) {
-                    SDL_Rect hl = {bx + 8, ry - 4, bw - 16, row_h - 4};
-                    SDL_SetRenderDrawColor(renderer, theme_cfg.menu_highlight.r, theme_cfg.menu_highlight.g, theme_cfg.menu_highlight.b, theme_cfg.menu_highlight.a);
-                    SDL_RenderFillRect(renderer, &hl);
-                }
-                SDL_Color lc = (i == tools_sel) ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
-                if (f22) {
-                    SDL_Surface* s = ttf_render_text_blended(f22, tool_labels[i], lc);
-                    if (s) {
-                        SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
-                        if (t) { SDL_Rect r = {bx+20, ry+row_h/2-s->h/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
-                        SDL_FreeSurface(s);
-                    }
-                }
-            }
-            if (f18) {
-                SDL_Surface* s = ttf_render_text_blended(f18, "[A] Run  [B] Close  [L1/R1] Tab", theme_cfg.menu_hint);
                 if (s) {
                     SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
                     if (t) { SDL_Rect r = {bx+bw/2-s->w/2, by+bh+6, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
@@ -2071,6 +2788,7 @@ struct GameInfo {
     std::string rating;
     std::string releasedate;
     bool cheevos = false;
+    int order = 0;   // position in gamelist.xml (for "auto sort OFF": exact gamelist.xml order)
 };
 
 // --- SEARCH MENU ---
@@ -2088,7 +2806,7 @@ static int show_search_menu(SDL_Renderer* renderer, const std::string& font_path
     // LED key_led11: accendilo quando la ricerca è in modalità giochi con delete abilitato (tasto 0)
 #ifndef CROSS_PLATFORM
     if (allow_delete)
-        system("echo 255 > /sys/class/leds/key_led11/brightness 2>/dev/null");
+        system("sh /mnt/sdcard/bin/manage_leds.sh -1 0 >/dev/null 2>&1");
 #endif
 
     if (font_cache.find(18) == font_cache.end()) font_cache[18] = ttf_open_font(font_path, 18);
@@ -2112,12 +2830,15 @@ static int show_search_menu(SDL_Renderer* renderer, const std::string& font_path
         if (!items[i].is_dir) {
             size_t dot = disp.rfind('.');
             std::string rom_name = (dot != std::string::npos) ? disp.substr(0, dot) : disp;
-            if (show_gamesearch_names && gamelist) {
+            if ((show_gamesearch_names || show_gamesearch_both_names) && gamelist) {
                 std::string key = rom_name;
                 std::transform(key.begin(), key.end(), key.begin(), ::tolower);
                 auto git = gamelist->find(key);
-                if (git != gamelist->end() && !git->second.name.empty())
+                if (git != gamelist->end() && !git->second.name.empty()) {
+                    if (show_gamesearch_both_names && git->second.name != rom_name)
+                        return git->second.name + " (" + rom_name + ")";
                     return git->second.name;
+                }
             }
             return rom_name;
         }
@@ -2152,8 +2873,32 @@ static int show_search_menu(SDL_Renderer* renderer, const std::string& font_path
         return res;
     };
 
+    // Remember the last highlighted entry across menu re-openings (separately for
+    // games vs systems search, since the same function serves both - gamelist is
+    // only non-null for a games search, see call site). Restored by display name,
+    // not by index, since the item set can differ between openings (different
+    // system/context, or the game was deleted) - falls back to the normal
+    // first-letter/first-item default whenever the name isn't found anymore.
+    static std::string last_search_name_games;
+    static std::string last_search_name_systems;
+    std::string& last_search_name = gamelist ? last_search_name_games : last_search_name_systems;
+
     std::vector<int> filtered = build_filtered(letter_sel);
     int list_sel = 0, list_scroll = 0;
+    if (!last_search_name.empty()) {
+        char want_letter = get_first_char(last_search_name);
+        for (int li = 0; li < N_LETTERS; li++) {
+            if (LETTERS[li] != want_letter || !has_items_set.count(LETTERS[li])) continue;
+            std::vector<int> cand = build_filtered(li);
+            for (int i = 0; i < (int)cand.size(); i++) {
+                if (get_display_name(cand[i]) == last_search_name) {
+                    letter_sel = li; filtered = cand; list_sel = i;
+                    break;
+                }
+            }
+            break;
+        }
+    }
     int page_size = 8; // updated each frame in draw section
     bool confirm_open = false; // finestra conferma eliminazione
 
@@ -2169,8 +2914,16 @@ static int show_search_menu(SDL_Renderer* renderer, const std::string& font_path
     SDL_RenderGetLogicalSize(renderer, &win_w, &win_h);
     if (win_w <= 0 || win_h <= 0) SDL_GetRendererOutputSize(renderer, &win_w, &win_h);
 
+    // Marquee for the highlighted row's name when it's too long to fit (same idea as
+    // the gamelist title marquee): only the selected row scrolls, reset on selection change.
+    float search_marquee_pos = -40.0f;
+    int search_marquee_last_sel = -1;
+    Uint32 search_marquee_last_tick = SDL_GetTicks();
+
     while (open) {
         Uint32 tick = SDL_GetTicks();
+        float search_dt = (tick - search_marquee_last_tick) / 1000.0f;
+        search_marquee_last_tick = tick;
         if (!filtered.empty() && tick >= fast_scroll_next) {
             if (up_held && (tick - up_hold_start > 2000)) {
                 list_sel = (list_sel - 1 + (int)filtered.size()) % (int)filtered.size();
@@ -2411,6 +3164,10 @@ static int show_search_menu(SDL_Renderer* renderer, const std::string& font_path
                 SDL_RenderFillRect(renderer, &sb_thumb);
                 SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND); // rimane BLEND per l'highlight
             }
+            if (list_sel != search_marquee_last_sel) {
+                search_marquee_pos = -40.0f;
+                search_marquee_last_sel = list_sel;
+            }
             for (int i = list_scroll; i < std::min(list_scroll + visible, total); i++) {
                 int ry = list_area_y + (i - list_scroll) * row_h;
                 bool sel = (i == list_sel);
@@ -2427,8 +3184,18 @@ static int show_search_menu(SDL_Renderer* renderer, const std::string& font_path
                     if (s) {
                         SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
                         if (t) {
-                            int tw = std::min(s->w, bw - 36); // -36 per lasciare spazio alla scrollbar
-                            SDL_Rect src = {0, 0, tw, s->h};
+                            int avail_w = bw - 36; // -36 per lasciare spazio alla scrollbar
+                            int src_x = 0, tw = std::min(s->w, avail_w);
+                            // Only the highlighted row scrolls - same idea as the gamelist
+                            // title marquee, so the rest of the list stays calm/scannable.
+                            if (sel && s->w > avail_w) {
+                                search_marquee_pos += 60.0f * search_dt;
+                                if (search_marquee_pos > (float)(s->w - avail_w + 40))
+                                    search_marquee_pos = -40.0f;
+                                src_x = (int)std::max(0.0f, search_marquee_pos);
+                                tw = std::min(avail_w, s->w - src_x);
+                            }
+                            SDL_Rect src = {src_x, 0, tw, s->h};
                             SDL_Rect dst = {bx + 20, ry + row_h/2 - s->h/2, tw, s->h};
                             SDL_RenderCopy(renderer, t, &src, &dst);
                             SDL_DestroyTexture(t);
@@ -2505,9 +3272,19 @@ static int show_search_menu(SDL_Renderer* renderer, const std::string& font_path
         SDL_Delay(16);
     }
 
+    // Save the highlighted entry for next time this menu opens (see restore logic
+    // above) - regardless of how we got here (confirm, cancel, or delete), so the
+    // menu always reopens where the user left it.
+    if (!filtered.empty() && list_sel >= 0 && list_sel < (int)filtered.size())
+        last_search_name = get_display_name(filtered[list_sel]);
+
 #ifndef CROSS_PLATFORM
-    if (allow_delete)
-        system("echo 0 > /sys/class/leds/key_led11/brightness 2>/dev/null");
+    if (allow_delete) {
+        // Turn key_led11 back off by reasserting the whole launcher LED
+        // profile - manage_leds.sh can only turn specific keys on, or
+        // everything off, not a single key off in isolation.
+        launcher_leds_profile();
+    }
 #endif
     return result;
 }
@@ -2517,6 +3294,7 @@ void update_carousel_textures(SDL_Renderer* renderer, const std::vector<MenuItem
                              SDL_Texture** bg_cur, SDL_Texture** dev_cur, SDL_Texture** dev_prev, SDL_Texture** dev_next,
                              SDL_Texture** ctrl_cur) {
     if (items.empty()) return;
+    trim_surface_cache_to_window(items, selected);
     auto safe_release = [](SDL_Texture** t) { if (*t) { SDL_DestroyTexture(*t); *t = nullptr; } };
     safe_release(bg_cur); safe_release(dev_cur); safe_release(dev_prev); safe_release(dev_next);
     if (ctrl_cur) safe_release(ctrl_cur);
@@ -2590,6 +3368,24 @@ int count_games_recursive(const std::string& path, const std::string& sys_name) 
         game_count_cache[sys_name] = count; // harmless double-write on race
     }
     return count;
+}
+
+// The carousel's "N Games" label comes from game_count_cache, which used to be
+// filled once and never refreshed: ROMs added/removed while the launcher was
+// running only showed up in the game list (rescanned on entry), never in the
+// carousel. These two helpers drop stale entries so the next lookup recounts.
+void invalidate_game_count(const std::string& sys_name) {
+    std::lock_guard<std::mutex> lk(g_count_mutex);
+    game_count_cache.erase(sys_name);
+}
+void invalidate_all_game_counts() {
+    std::lock_guard<std::mutex> lk(g_count_mutex);
+    game_count_cache.clear();
+}
+// Recount straight from disk (used when leaving a system's game list).
+int count_games_fresh(const std::string& path, const std::string& sys_name) {
+    invalidate_game_count(sys_name);
+    return count_games_recursive(path, sys_name);
 }
 
 std::vector<MenuItem> scan_directory(const std::string& path, bool only_dirs, const std::string& sys_context = "") {
@@ -2678,7 +3474,7 @@ void load_extensions_cfg(const std::string& path) {
                     if (!name.empty()) sset.insert(name);
                 }
             } else if (sys == "_home_mode") {
-                try { home_mode = std::stoi(line.substr(sep + 1)); } catch (...) {}
+                try { int v = std::stoi(line.substr(sep + 1)); if (home_mode_opt < 0) home_mode = v; } catch (...) {}
             } else if (sys == "_show_gamelist_names") {
                 std::string val = line.substr(sep + 1);
                 val.erase(std::remove_if(val.begin(), val.end(), ::isspace), val.end());
@@ -2732,6 +3528,36 @@ SDL_AudioDeviceID music_audio_device = 0;
 std::vector<std::string> music_tracks;
 int music_track_index = 0;
 std::string music_track_name_overlay;   // displayed as overlay when track changes
+
+// --- MUSIC SHUFFLE (auto-advance only) ---
+// "Bag of indices" not yet drawn in the current shuffle cycle - guarantees every
+// track plays exactly once before the bag is rebuilt and reshuffled.
+std::vector<int> music_shuffle_bag;
+
+static void refill_music_shuffle_bag(int avoid_first = -1) {
+    music_shuffle_bag.clear();
+    if (music_tracks.empty()) return;
+    music_shuffle_bag.reserve(music_tracks.size());
+    for (int i = 0; i < (int)music_tracks.size(); i++) music_shuffle_bag.push_back(i);
+
+    static bool seeded = false;
+    if (!seeded) { srand((unsigned)SDL_GetTicks()); seeded = true; }
+    for (int i = (int)music_shuffle_bag.size() - 1; i > 0; i--) {
+        int j = rand() % (i + 1);
+        std::swap(music_shuffle_bag[i], music_shuffle_bag[j]);
+    }
+    // Avoid immediately replaying the track that just finished when the bag wraps.
+    if (avoid_first >= 0 && music_shuffle_bag.size() > 1 && music_shuffle_bag.back() == avoid_first)
+        std::swap(music_shuffle_bag.back(), music_shuffle_bag[music_shuffle_bag.size() - 2]);
+}
+
+static int next_shuffle_track_index() {
+    if (music_shuffle_bag.empty()) refill_music_shuffle_bag(music_track_index);
+    if (music_shuffle_bag.empty()) return music_track_index; // no tracks at all
+    int idx = music_shuffle_bag.back();
+    music_shuffle_bag.pop_back();
+    return idx;
+}
 Uint32 music_track_name_until = 0;      // SDL_GetTicks() deadline for overlay
 
 std::vector<std::string> scan_music_tracks(const std::string& theme_name) {
@@ -2938,6 +3764,146 @@ std::string find_video_file(const std::string& roms_base, const std::string& sys
     return find_video_in_folder(sys_folder, game_name);
 }
 
+// --- SCREENSAVER ---
+// Pool di video riproducibili dallo screensaver, costruito scandendo la
+// cartella videos/ di ogni sistema (solo root, non le subfolder - feature
+// secondaria, non vale la complessità di ricorrere nelle subfolder). Ogni
+// video viene associato alla ROM dallo stesso nome file (stesso schema già
+// usato altrove per boxart/screenshot/video di un gioco specifico), scartato
+// se non c'è una ROM corrispondente (altrimenti "A lancia il gioco" non
+// avrebbe nulla da lanciare).
+//
+// La scansione gira in un thread di background (stesso principio del
+// preloader carousel già presente) e viene lanciata SOLO se lo screensaver è
+// abilitato - altrimenti chi non usa la feature non deve pagarne il costo.
+// Prima versione (sincrona, nel thread principale) rendeva l'avvio
+// visibilmente più lento: oltre allo scan vero e proprio, per OGNI video
+// veniva ri-scandita per intero la cartella ROM del sistema (find_file_
+// ignore_case apre+legge l'intera dir ad ogni chiamata) - O(video×rom) per
+// sistema invece di O(video+rom). Ora le ROM di ciascun sistema vengono
+// indicizzate una sola volta (stem minuscolo -> nome file) prima di scorrere
+// i video di quel sistema.
+struct ScreensaverEntry { std::string media_path; std::string system; std::string rom_filename; bool is_video; };
+std::vector<ScreensaverEntry> screensaver_pool;
+std::vector<int> screensaver_shuffle_bag;
+static std::mutex g_screensaver_pool_mutex;
+static std::atomic<bool> g_screensaver_scan_running{false};
+static std::atomic<bool> g_screensaver_scan_stop{false};
+static std::thread g_screensaver_scan_th;
+
+static void screensaver_scan_stop_join() {
+    g_screensaver_scan_stop.store(true);
+    if (g_screensaver_scan_th.joinable()) g_screensaver_scan_th.join();
+}
+
+// Scans <system>/<folder_name>/ across every system, matching each file to a
+// ROM by filename stem (same technique regardless of folder - videos or
+// screenshots). Returns the entries found; empty if none.
+static std::vector<ScreensaverEntry> screensaver_scan_folder(const std::string& roms_base_p,
+                                                               const std::string& folder_name,
+                                                               bool is_video) {
+    std::vector<ScreensaverEntry> found;
+    std::vector<MenuItem> all_sys = scan_directory(roms_base_p, true);
+    for (const auto& s : all_sys) {
+        if (g_screensaver_scan_stop.load()) break;
+        std::string mfolder = find_subdir_ignore_case(roms_base_p + "/" + s.name, folder_name);
+        if (mfolder.empty()) continue;
+        // Indicizza le ROM di questo sistema una sola volta.
+        std::map<std::string, std::string> rom_index;
+        {
+            DIR* rd = opendir((roms_base_p + "/" + s.name).c_str());
+            if (rd) {
+                struct dirent* re;
+                while ((re = readdir(rd)) != NULL) {
+                    std::string rn = re->d_name;
+                    if (rn.empty() || rn[0] == '.') continue;
+                    size_t rdot = rn.find_last_of('.');
+                    std::string rstem = (rdot == std::string::npos) ? rn : rn.substr(0, rdot);
+                    std::transform(rstem.begin(), rstem.end(), rstem.begin(), ::tolower);
+                    rom_index[rstem] = rn;
+                }
+                closedir(rd);
+            }
+        }
+        if (rom_index.empty()) continue;
+        DIR* d = opendir(mfolder.c_str());
+        if (!d) continue;
+        struct dirent* e;
+        while ((e = readdir(d)) != NULL) {
+            if (g_screensaver_scan_stop.load()) break;
+            std::string name = e->d_name;
+            if (name.empty() || name[0] == '.') continue;
+            size_t dot = name.find_last_of('.');
+            std::string stem = (dot == std::string::npos) ? name : name.substr(0, dot);
+            std::transform(stem.begin(), stem.end(), stem.begin(), ::tolower);
+            auto it = rom_index.find(stem);
+            if (it == rom_index.end()) continue; // nessuna ROM corrispondente: scartato
+            found.push_back({ mfolder + "/" + name, s.name, it->second, is_video });
+        }
+        closedir(d);
+    }
+    return found;
+}
+
+void build_screensaver_pool_async() {
+    if (g_screensaver_scan_running.load()) return; // uno scan è già in corso
+    screensaver_scan_stop_join();
+    g_screensaver_scan_stop.store(false);
+    g_screensaver_scan_running.store(true);
+    std::string roms_base_p = gamelist_roms_base;
+    bool prefer_video = (screensaver_media_mode == 0);
+    g_screensaver_scan_th = std::thread([roms_base_p, prefer_video]() {
+        // Scansiona prima la cartella preferita dall'utente (video o
+        // screenshot); se risulta vuota, ricade sull'altra piuttosto che
+        // lasciare lo screensaver permanentemente inerte.
+        std::vector<ScreensaverEntry> local_pool = prefer_video
+            ? screensaver_scan_folder(roms_base_p, "videos", true)
+            : screensaver_scan_folder(roms_base_p, "screenshots", false);
+        if (local_pool.empty() && !g_screensaver_scan_stop.load())
+            local_pool = prefer_video
+                ? screensaver_scan_folder(roms_base_p, "screenshots", false)
+                : screensaver_scan_folder(roms_base_p, "videos", true);
+        if (!g_screensaver_scan_stop.load()) {
+            std::lock_guard<std::mutex> lk(g_screensaver_pool_mutex);
+            screensaver_pool = std::move(local_pool);
+            screensaver_shuffle_bag.clear();
+        }
+        g_screensaver_scan_running.store(false);
+    });
+}
+
+// Stesso pattern "sacchetto" (Fisher-Yates) già usato per music_shuffle: ogni
+// video viene riprodotto esattamente una volta prima di rimescolare, evitando
+// ripetizioni ravvicinate.
+int next_screensaver_index() {
+    std::lock_guard<std::mutex> lk(g_screensaver_pool_mutex);
+    if (screensaver_pool.empty()) return -1;
+    if (screensaver_shuffle_bag.empty()) {
+        screensaver_shuffle_bag.resize(screensaver_pool.size());
+        for (size_t i = 0; i < screensaver_pool.size(); i++) screensaver_shuffle_bag[i] = (int)i;
+        for (size_t i = screensaver_shuffle_bag.size() - 1; i > 0; i--) {
+            size_t j = (size_t)rand() % (i + 1);
+            std::swap(screensaver_shuffle_bag[i], screensaver_shuffle_bag[j]);
+        }
+    }
+    int idx = screensaver_shuffle_bag.back();
+    screensaver_shuffle_bag.pop_back();
+    return idx;
+}
+
+// Helper thread-safe: il pool viene (ri)popolato dal thread di scansione in
+// background, quindi ogni accesso dal thread principale passa da qui invece
+// di toccare screensaver_pool direttamente.
+static bool screensaver_pool_has_media() {
+    std::lock_guard<std::mutex> lk(g_screensaver_pool_mutex);
+    return !screensaver_pool.empty();
+}
+static ScreensaverEntry screensaver_entry_at(int idx) {
+    std::lock_guard<std::mutex> lk(g_screensaver_pool_mutex);
+    if (idx < 0 || idx >= (int)screensaver_pool.size()) return ScreensaverEntry{};
+    return screensaver_pool[idx];
+}
+
 // Cerca il file media (boxart/screenshots/marquees/3dboxes/ecc.) per un gioco.
 // Se cur_rel punta a una subfolder, prova prima <subfolder>/<categoria>/
 // poi ricade su <sistema>/<categoria>/.
@@ -2963,7 +3929,7 @@ static std::string find_game_media(const std::string& roms_base,
     return find_file_ignore_case(root_media, g_name);
 }
 
-void start_video_preview(const std::string& video_path) {
+void start_video_preview(const std::string& video_path, bool mute = false) {
     stop_video_preview();
     video_running = true;
 
@@ -2976,11 +3942,12 @@ void start_video_preview(const std::string& video_path) {
     wanted_spec.samples = 4096;
     wanted_spec.callback = nullptr;  // SDL_QueueAudio mode
     wanted_spec.userdata = nullptr;
-    video_audio_device = SDL_OpenAudioDevice(NULL, 0, &wanted_spec, NULL, 0);
+    // mute (screensaver con "video sound" OFF): nessun device audio e nessun decoder audio
+    if (!mute) video_audio_device = SDL_OpenAudioDevice(NULL, 0, &wanted_spec, NULL, 0);
     if (video_audio_device) SDL_PauseAudioDevice(video_audio_device, 0);
     video_audio_queued_bytes = 0; // reset contatore per fade-in
 
-    video_thread = std::thread([video_path]() {
+    video_thread = std::thread([video_path, mute]() {
       // Declare thread management objects outside try-catch so they are accessible
       // in the catch block and their destructors run only after catch completes
       std::shared_ptr<AudioPktQueue> apq;
@@ -3002,6 +3969,7 @@ void start_video_preview(const std::string& video_path) {
                 audio_stream = i;
         }
         if (video_stream == -1) { avformat_close_input(&fmt_ctx); return; }
+        if (mute) audio_stream = -1; // niente audio: i pacchetti audio vengono scartati dal demuxer
 
         // Setup video decoder
         AVCodecParameters* v_codecpar = fmt_ctx->streams[video_stream]->codecpar;
@@ -3445,6 +4413,23 @@ struct FavoriteGame {
 
 std::vector<FavoriteGame> favorites_list;
 
+// --- NAMES SHOWN, PER LIST ---
+// Which name a list shows for its games: the ROM file name, the game name (from the gamelist) or both.
+// One setting per system, plus one each for FAVORITES, LAST PLAYED and every collection.
+// Saved in launcher_options.txt ("names:<key>=rom|game|both"); a list without a line uses its default:
+//   systems  -> the global options "Show game names (list)" / "Show ROM+game name (list)"
+//   FAVORITES, LAST PLAYED, collections -> the game name.
+std::string g_names_key;                     // key of the special list (FAVORITES...) being sorted: set by build_sf_aux_*
+static bool names_key_special(const std::string& key) {
+    return key == "FAVORITES" || key == "LAST PLAYED" || key.rfind("COLLECTION:", 0) == 0;
+}
+// 1=ROM name, 2=game name, 3=ROM + game name
+static int names_eff_mode(const std::string& key) {
+    auto it = names_per_view.find(key);
+    if (it != names_per_view.end() && it->second >= 1 && it->second <= 3) return it->second;
+    if (names_key_special(key)) return 2;
+    return show_gamelist_both_names ? 3 : (show_gamelist_names ? 2 : 1);
+}
 void load_favs() {
     favorites_list.clear();
     favorites_list.reserve(256);
@@ -3609,6 +4594,9 @@ std::vector<MenuItem> gamelist_base_items; // copia originale prima di sort/filt
 // 9=Play Order (nessun riordino: preserva l'ordine originale di gamelist_base_items —
 //   usato come default per LAST PLAYED per mantenere l'ordine reale di lastplayed_list)
 static const int SF_SORT_PLAYORDER = 9;
+// 10=System A-Z (then game name): offered only in FAVORITES, where games of different systems are mixed
+static const int SF_SORT_SYSTEM = 10;
+static const int SF_SORT_SYSTEM_DESC = 11; // 11=System Z-A (then game name A-Z)
 int  sf_sort_mode        = 0;
 std::string sf_filter_genre;
 std::string sf_filter_developer;
@@ -3637,6 +4625,16 @@ static void sf_reset() {
     sf_sort_mode = 0; sf_filter_genre.clear(); sf_filter_developer.clear();
     sf_filter_publisher.clear(); sf_filter_min_rating = 0;
     sf_filter_min_grating = 0; sf_filter_cheevos = false;
+}
+// Entering FAVORITES: default sort is A-Z, or the exact order of favorites.txt when auto sort is switched off.
+static void sf_reset_favorites() {
+    sf_reset();
+    if (!favorites_auto_sort) sf_sort_mode = SF_SORT_PLAYORDER;
+}
+// Entering a system: default sort is A-Z, or the exact gamelist.xml order when auto sort is switched off for that system.
+static void sf_reset_system(const std::string& sys) {
+    sf_reset();
+    if (auto_sort_off_systems.count(sys)) sf_sort_mode = SF_SORT_PLAYORDER;
 }
 
 static std::string user_ratings_path() {
@@ -3855,6 +4853,7 @@ static std::string extract_tag(const std::string& xml, const std::string& tag) {
 // Le entry già presenti in dest non vengono sovrascritte (chiama con la mappa
 // vuota per un caricamento da zero; chiamala di nuovo con la mappa già popolata
 // per fare un merge dove le nuove entry vincono su quelle esistenti).
+static int g_gl_order = 0;   // grows across files: entries of a subfolder gamelist come after the root ones
 static void parse_gamelist_into(std::map<std::string, GameInfo>& dest,
                                  const std::string& gl_path) {
     std::ifstream f(gl_path);
@@ -3889,6 +4888,7 @@ static void parse_gamelist_into(std::map<std::string, GameInfo>& dest,
         gi.rating      = extract_tag(block, "rating");
         gi.releasedate = extract_tag(block, "releasedate");
         gi.cheevos     = (extract_tag(block, "cheevos") == "1");
+        gi.order       = g_gl_order++;
 
         // Chiave: filename senza path e senza estensione, lowercase
         std::string key = gi.path;
@@ -4124,6 +5124,7 @@ const GameInfo* find_game_info_for_system(const std::string& system, const std::
 //   Collections:         stem del filename (senza estensione)
 // ---------------------------------------------------------------------------
 static void build_sf_aux_for_favs() {
+    g_names_key = "FAVORITES";
     sf_aux_gl.clear(); sf_item_gids.clear();
     for (const auto& fav : favorites_list) {
         std::string sys, fname;
@@ -4140,6 +5141,7 @@ static void build_sf_aux_for_favs() {
 }
 
 static void build_sf_aux_for_lp() {
+    g_names_key = "LAST PLAYED";
     sf_aux_gl.clear(); sf_item_gids.clear();
     for (const auto& lp : lastplayed_list) {
         std::string sys, fname;
@@ -4156,6 +5158,7 @@ static void build_sf_aux_for_lp() {
 }
 
 static void build_sf_aux_for_col(const std::string& col_name) {
+    g_names_key = "COLLECTION:" + col_name;
     sf_aux_gl.clear(); sf_item_gids.clear();
     if (!collection_games.count(col_name)) return;
     for (const auto& gid : collection_games.at(col_name)) {
@@ -4277,9 +5280,10 @@ static void apply_sort_filter(std::vector<MenuItem>& items,
         return (it2 != sf_item_gids.end()) ? it2->second : "";
     };
 
-    // Display name per il sort (gamelist se show_gamelist_names, altrimenti stem)
+    // Display name per il sort (gamelist se show_gamelist_names/show_gamelist_both_names, altrimenti stem)
+    const int sort_names_mode = names_eff_mode(cur_sys.empty() ? g_names_key : cur_sys);
     auto sort_name = [&](const MenuItem& m) -> std::string {
-        if (show_gamelist_names) {
+        if (sort_names_mode != 1) {
             const GameInfo* gi = get_gi(m);
             if (gi && !gi->name.empty()) {
                 std::string n = gi->name;
@@ -4402,7 +5406,29 @@ static void apply_sort_filter(std::vector<MenuItem>& items,
             });
             break;
         case SF_SORT_PLAYORDER: // Play Order — nessun riordino, preserva l'ordine originale
+            // In a system's list the "original" order is the one of gamelist.xml (games without an entry go last, in their original order)
+            if (!cur_sys.empty())
+                std::stable_sort(games.begin(), games.end(), [&](const MenuItem& a, const MenuItem& b) {
+                    const GameInfo* ga = get_gi(a); const GameInfo* gb = get_gi(b);
+                    return (ga ? ga->order : INT_MAX) < (gb ? gb->order : INT_MAX);
+                });
             break;
+        case SF_SORT_SYSTEM:
+        case SF_SORT_SYSTEM_DESC: { // Sistema A→Z / Z→A (nome della cartella del sistema), poi nome del gioco (sempre A→Z)
+            const bool sys_desc = (sf_sort_mode == SF_SORT_SYSTEM_DESC);
+            auto sys_key = [&](const MenuItem& m) -> std::string {
+                std::string sy = cur_sys, fn;
+                if (!m.game_id.empty()) split_game_id(m.game_id, sy, fn);
+                std::transform(sy.begin(), sy.end(), sy.begin(), ::tolower);
+                return sy;
+            };
+            std::stable_sort(games.begin(), games.end(), [&](const MenuItem& a, const MenuItem& b) {
+                std::string sa = sys_key(a), sb = sys_key(b);
+                if (sa != sb) return sys_desc ? (sa > sb) : (sa < sb);
+                return sort_name(a) < sort_name(b);
+            });
+            break;
+        }
     }
 
     // Cartelle sempre prima, poi giochi ordinati/filtrati
@@ -4418,7 +5444,9 @@ static void apply_sort_filter(std::vector<MenuItem>& items,
 // Usare current_gamelist per costruire le liste dinamiche di genere/developer/publisher.
 static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& font_path,
                                    SDL_Texture* bg_tex,
-                                   const std::map<std::string, GameInfo>& gl) {
+                                   const std::map<std::string, GameInfo>& gl,
+                                   bool is_favorites = false,
+                                   const std::string& names_key = "") {
     if (font_cache.find(18) == font_cache.end()) font_cache[18] = ttf_open_font(font_path, 18);
     if (font_cache.find(22) == font_cache.end()) font_cache[22] = ttf_open_font(font_path, 22);
     TTF_Font* f18 = font_cache.count(18) ? font_cache[18] : nullptr;
@@ -4465,23 +5493,53 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
         "Global Rating (high to low)",
         "Global Rating (low to high)",
         "Genre",
-        "Play Order (original)"
+        "Play Order (original)",
+        "System A -> Z",         // only offered in FAVORITES
+        "System Z -> A"          // only offered in FAVORITES
     };
-    const int N_SORTS = 10;
+    // Rows of the SORT tab: each one is a sort mode, or ROW_TOGGLE (FAVORITES only: auto sort on/off).
+    // In FAVORITES the two System sorts come first, then the on/off switch, then the usual sorts.
+    // A system's list has the same switch (off = exact order of gamelist.xml), as its first row.
+    const int ROW_TOGGLE = -1;
+    const bool is_system_list = !is_favorites && !names_key.empty() && !names_key_special(names_key);
+    const bool has_toggle = is_favorites || is_system_list;
+    bool auto_on = is_favorites ? favorites_auto_sort : !auto_sort_off_systems.count(names_key);
+    std::vector<int> rows;
+    if (is_favorites) { rows.push_back(SF_SORT_SYSTEM); rows.push_back(SF_SORT_SYSTEM_DESC); }
+    if (has_toggle) rows.push_back(ROW_TOGGLE);
+    for (int m = 0; m < 10; m++) rows.push_back(m);
+    const int N_SORTS = (int)rows.size();
+    bool auto_sort_changed = false;
 
     // Labels tab FILTER
     const char* filter_labels[] = {
         "Genre", "Developer", "Publisher",
         "Min. Personal Rating", "Min. Global Rating",
-        "RetroAchievements only"
+        "RetroAchievements only",
+        "Names shown (this list)"
     };
-    const int N_FILTERS = 6;
+    const int N_FILTERS = 7;
+    // Names shown in this list: 0=default, 1=ROM name, 2=game name, 3=ROM + game name
+    const bool names_special = names_key_special(names_key);
+    int nm_val = 0;
+    { auto it = names_per_view.find(names_key); if (it != names_per_view.end()) nm_val = it->second; }
+    if (names_special && nm_val == 0) nm_val = 2;                    // special lists: the game name is the default
+    const std::vector<int> nm_cycle = names_special ? std::vector<int>{2, 1, 3} : std::vector<int>{0, 1, 2, 3};
+    auto nm_step = [&](int dir) {
+        int k = 0; for (int i = 0; i < (int)nm_cycle.size(); i++) if (nm_cycle[i] == nm_val) k = i;
+        nm_val = nm_cycle[(k + dir + (int)nm_cycle.size()) % (int)nm_cycle.size()];
+    };
+    bool names_changed = false;
 
     int tab = 0; // 0=ORDINA 1=FILTRA
-    int sel = sort_m; // selezione tab ORDINA
+    int sel = 0; // selezione tab ORDINA (riga del sort corrente)
+    for (int i = 0; i < N_SORTS; i++) if (rows[i] == sort_m) { sel = i; break; }
+    // FAVORITES with auto sort OFF: open on the on/off row (otherwise the cursor lands on "Play Order", far from it)
+    if (has_toggle && !auto_on)
+        for (int i = 0; i < N_SORTS; i++) if (rows[i] == ROW_TOGGLE) { sel = i; break; }
     int fsel = 0;     // selezione tab FILTRA
     const int max_vis = 10;
-    int scroll = 0, fscroll = 0;
+    int scroll = std::max(0, sel - max_vis + 1), fscroll = 0; // (with the current sort possibly past the 10th row)
     bool changed = false;
     bool open = true;
     Uint32 next_input = SDL_GetTicks() + 200;
@@ -4538,7 +5596,17 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
                 if (btn == 29) { sel = std::max(0, sel - 1); if (sel < scroll) scroll = sel; }
                 if (btn == 32) { sel = std::min(N_SORTS - 1, sel + 1); if (sel >= scroll + max_vis) scroll = sel - max_vis + 1; }
                 if (btn == 1) { // A: applica sort
-                    sort_m = sel; changed = true; open = false; break;
+                    if (rows[sel] == ROW_TOGGLE) {
+                        // FAVORITES: auto sort on/off. Off = exact order of favorites.txt. On = A-Z.
+                        auto_on = !auto_on;
+                        auto_sort_changed = true;
+                        sort_m = auto_on ? 0 : SF_SORT_PLAYORDER;
+                    } else {
+                        sort_m = rows[sel];
+                        // choosing a sort means you want sorting: switch auto sort back on
+                        if (has_toggle && !auto_on) { auto_on = true; auto_sort_changed = true; }
+                    }
+                    changed = true; open = false; break;
                 }
             } else { // --- TAB FILTRA ---
                 if (btn == 29) { fsel = std::max(0, fsel - 1); if (fsel < fscroll) fscroll = fsel; }
@@ -4549,6 +5617,7 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
                     if (fsel == 2 && !publishers.empty()) { pi_idx = (pi_idx - 1 + (int)publishers.size()) % (int)publishers.size(); changed = true; }
                     if (fsel == 3) { min_rat  = std::max(0, min_rat  - 1); changed = true; }
                     if (fsel == 4) { min_grat = std::max(0, min_grat - 1); changed = true; }
+                    if (fsel == 6) { nm_step(-1); names_changed = true; changed = true; }
                 }
                 if (btn == 31) { // RIGHT
                     if (fsel == 0 && !genres.empty())     { gi_idx = (gi_idx + 1) % (int)genres.size(); changed = true; }
@@ -4556,6 +5625,7 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
                     if (fsel == 2 && !publishers.empty()) { pi_idx = (pi_idx + 1) % (int)publishers.size(); changed = true; }
                     if (fsel == 3) { min_rat  = std::min(5, min_rat  + 1); changed = true; }
                     if (fsel == 4) { min_grat = std::min(5, min_grat + 1); changed = true; }
+                    if (fsel == 6) { nm_step(+1); names_changed = true; changed = true; }
                 }
                 if (btn == 1) { // A
                     if (fsel == 5) { cheevos_f = !cheevos_f; changed = true; } // RetroAchievements ora è indice 5
@@ -4584,7 +5654,7 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
         SDL_RenderDrawRect(renderer, &box);
 
         // Tab bar
-        const char* tab_names[] = {"SORT", "FILTER"};
+        const char* tab_names[] = {"SORT", "FILTER & NAMES"};
         int tab_w = bw / 2;
         for (int ti = 0; ti < 2; ti++) {
             SDL_Rect tr = {bx + ti * tab_w, by_box, tab_w, tab_h};
@@ -4599,8 +5669,9 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
                                    theme_cfg.menu_tab_border.b, theme_cfg.menu_tab_border.a);
             SDL_RenderDrawRect(renderer, &tr);
             SDL_Color tc = active ? theme_cfg.menu_tab_label_active : theme_cfg.menu_tab_label_normal;
-            if (fT) {
-                SDL_Surface* s = ttf_render_text_blended(fT, tab_names[ti], tc);
+            TTF_Font* fTab = menu_tab_font(font_path, fT);   // tab labels only (the items below keep fT)
+            if (fTab) {
+                SDL_Surface* s = ttf_render_text_blended(fTab, tab_names[ti], tc);
                 if (s) {
                     SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
                     if (t) { SDL_Rect r = {bx + ti*tab_w + tab_w/2 - s->w/2, by_box + tab_h/2 - s->h/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
@@ -4617,7 +5688,7 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
             for (int i = scroll; i < scroll + vis && i < N_SORTS; i++) {
                 int ry = list_y + (i - scroll) * row_h;
                 bool is_sel = (i == sel);
-                bool is_cur = (i == sort_m);
+                bool is_cur = (rows[i] == sort_m);
                 if (is_sel) {
                     SDL_Rect hr = {bx + 2, ry, bw - 4, row_h - 2};
                     SDL_SetRenderDrawColor(renderer, theme_cfg.menu_highlight.r, theme_cfg.menu_highlight.g,
@@ -4627,7 +5698,9 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
                 SDL_Color col = is_sel ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
                 // Checkmark se è il sort corrente
                 std::string lbl = (is_cur ? "\xe2\x96\xb8 " : "  ");
-                lbl += sort_labels[i];
+                if (rows[i] == ROW_TOGGLE) lbl += auto_on ? "Auto sort: ON" : (is_favorites ? "Auto sort: OFF (favorites.txt order)" : "Auto sort: OFF (gamelist.xml order)");
+                else if (rows[i] == SF_SORT_PLAYORDER && is_system_list) lbl += "Play Order (gamelist.xml)";
+                else lbl += sort_labels[rows[i]];
                 if (fT) {
                     SDL_Surface* s = ttf_render_text_blended(fT, lbl.c_str(), col);
                     if (s) { SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s); if (t) { SDL_Rect r = {item_x, ry + (row_h - s->h)/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); } SDL_FreeSurface(s); }
@@ -4646,7 +5719,7 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
             }
         } else { // --- TAB FILTRA ---
             // Descrizioni valori
-            const char* filt_values[6];
+            const char* filt_values[7];
             std::string gv = genres.empty()     ? "--" : (genres[gi_idx].empty()     ? "All" : genres[gi_idx]);
             std::string dv = developers.empty() ? "--" : (developers[di_idx].empty() ? "All" : developers[di_idx]);
             std::string pv = publishers.empty() ? "--" : (publishers[pi_idx].empty() ? "All" : publishers[pi_idx]);
@@ -4658,6 +5731,9 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
             filt_values[0] = gv.c_str(); filt_values[1] = dv.c_str();
             filt_values[2] = pv.c_str(); filt_values[3] = rv.c_str();
             filt_values[4] = grv.c_str(); filt_values[5] = cv.c_str();
+            static const char* nm_labels[] = {"Default (global setting)", "ROM name", "Game name", "ROM + game name"};
+            std::string nv = (names_special && nm_val == 2) ? "Game name (default)" : nm_labels[std::max(0, std::min(3, nm_val))];
+            filt_values[6] = nv.c_str();
 
             for (int i = fscroll; i < fscroll + max_vis && i < N_FILTERS; i++) {
                 int ry = list_y + (i - fscroll) * row_h;
@@ -4709,13 +5785,24 @@ static bool show_sort_filter_menu(SDL_Renderer* renderer, const std::string& fon
         sf_filter_min_grating = min_grat;
         sf_filter_cheevos     = cheevos_f;
     }
+    if (auto_sort_changed) {
+        if (is_favorites) favorites_auto_sort = auto_on;
+        else if (auto_on) auto_sort_off_systems.erase(names_key);
+        else auto_sort_off_systems.insert(names_key);
+        save_options_settings();
+    }
+    if (names_changed && !names_key.empty()) {
+        if (nm_val == 0 || (names_special && nm_val == 2)) names_per_view.erase(names_key);   // back to the default
+        else names_per_view[names_key] = nm_val;
+        save_options_settings();
+    }
     return changed;
 }
 
 // ---------------------------------------------------------------------------
 // --- SD CARD UPDATE SYSTEM ---
 // Integrates the standalone update scripts (bin/download_updates.sh,
-// bin/download_two_gamepad2_patch.sh) into the launcher UI: a lightweight
+// bin/download_*.sh) into the launcher UI: a lightweight
 // version check is reimplemented here in C++ (so we can show a Yes/No prompt
 // before touching anything), while the actual download/backup/unzip work is
 // still delegated to the existing shell scripts, unmodified, exactly as they
@@ -4809,6 +5896,103 @@ static UpdateCheckResult check_for_update() {
     else if (rpat > lpat)                                  res.kind = UpdateKind::PATCH; // partial update
     else                                                    res.kind = UpdateKind::ERR;   // remote older than local (unexpected)
     return res;
+#endif
+}
+
+// Same /proc/net/wireless parsing as the HUD WiFi icon (ogni 5 secondi, in the main
+// loop below) - duplicated rather than shared because that block also derives the
+// icon index from the raw level and runs on its own timer, which this doesn't need.
+// Here we only care whether the radio has associated with an AP at all (level
+// present and non-zero), as a cheap proxy for "the network is probably usable now".
+static bool wifi_is_associated() {
+#ifdef CROSS_PLATFORM
+    return true;
+#else
+    std::ifstream f_wifi("/proc/net/wireless");
+    if (!f_wifi.is_open()) return false;
+    std::string line;
+    int level = -999;
+    while (std::getline(f_wifi, line)) {
+        if (line.find(":") != std::string::npos) {
+            std::stringstream ss(line);
+            std::string iface, status, link, level_str;
+            ss >> iface >> status >> link >> level_str;
+            try {
+                level_str.erase(std::remove(level_str.begin(), level_str.end(), '.'), level_str.end());
+                if (!level_str.empty()) level = std::stoi(level_str);
+            } catch(...) {}
+        }
+    }
+    return level != -999 && level != 0;
+#endif
+}
+
+// --- TAB SYSTEM: WiFi radio control, same backing files/commands as the
+// standalone wifi_toggle app (/data/wifi_configure.txt for saved
+// ssid=/password=, /data/wpa_supplicant.conf written fresh each start), so
+// anything saved by either tool keeps working from the other. Guarded with
+// NATIVE_BASE_PATH like the patch-script runners above: on the native test
+// build these are no-ops that just report nothing is running/configured,
+// never touching a real radio or device-only paths.
+
+// "On" here means the wpa_supplicant process exists, i.e. the radio has
+// been told to associate - independent of whether it actually succeeded
+// (see wifi_is_associated() above for that).
+static bool sys_wifi_is_on() {
+#ifdef NATIVE_BASE_PATH
+    return false;
+#else
+    return system("pgrep -x wpa_supplicant >/dev/null 2>&1") == 0;
+#endif
+}
+
+static std::string sys_wifi_current_ssid() {
+#ifdef NATIVE_BASE_PATH
+    return "";
+#else
+    FILE* f = popen("iwgetid wlan0 -r 2>/dev/null", "r");
+    if (!f) return "";
+    char buf[256] = {};
+    if (!fgets(buf, sizeof(buf), f)) { pclose(f); return ""; }
+    pclose(f);
+    std::string s(buf);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    return s;
+#endif
+}
+
+// Stops the radio. Only kills wpa_supplicant and brings the interface down -
+// dhcpcd runs as a single system-wide daemon (started independently at boot,
+// not per-interface) and must stay alive; it will simply have nothing to
+// manage on wlan0 until it comes back up.
+static void sys_wifi_stop() {
+#ifndef NATIVE_BASE_PATH
+    system("killall -9 wpa_supplicant 2>/dev/null");
+    system("ifconfig wlan0 down 2>/dev/null");
+#endif
+}
+
+// Starts the radio the same way the boot script does
+// (/etc/init.d/S66load_wifi_modules): wpa_supplicant against the real,
+// persistent config at /oem/wpa_supplicant.conf. That file already holds
+// whatever networks are known (factory BSSID-pinned entries plus any added
+// via wifi_save_credentials) - this never (re)writes it, only launches
+// against it. dhcpcd is already running system-wide and picks up wlan0's IP
+// on its own once it associates, same as at boot. Returns false only if that
+// config file is missing entirely, which the caller treats as "nothing
+// saved yet, go scan instead".
+static bool sys_wifi_start() {
+#ifdef NATIVE_BASE_PATH
+    return false;
+#else
+    std::ifstream cfg("/oem/wpa_supplicant.conf");
+    if (!cfg.is_open()) return false;
+    cfg.close();
+
+    system("ifconfig wlan0 up 2>/dev/null");
+    system("killall -9 wpa_supplicant 2>/dev/null");
+    system("wpa_supplicant -B -i wlan0 -c /oem/wpa_supplicant.conf 2>/dev/null");
+    return true;
 #endif
 }
 
@@ -5056,12 +6240,12 @@ static bool run_update_apply_script_with_progress(SDL_Renderer* renderer, const 
 #endif
 }
 
-// Runs the existing, unmodified 2-gamepad patch script.
-static bool run_two_gamepad_patch_script() {
+// Runs the existing, unmodified MAME hotkey patch script (download a fixed zip, unzip over /mnt/sdcard, exit 0/1).
+static bool run_mame_hotkey_patch_script() {
 #ifdef NATIVE_BASE_PATH
     return false;
 #else
-    int rc = system("sh /mnt/sdcard/bin/download_two_gamepad2_patch.sh");
+    int rc = system("sh /mnt/sdcard/bin/download_Mame_hotkey_patch.sh");
     return rc == 0;
 #endif
 }
@@ -5202,9 +6386,20 @@ static void show_wait_screen(SDL_Renderer* renderer, const std::string& font_pat
 // (silent_if_none=true: says nothing when there's no update or the check fails,
 // so boot isn't interrupted on flaky/no WiFi) and from TOOLS > Check for Updates
 // (silent_if_none=false: always reports the outcome, since the user asked).
-void run_update_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex, bool silent_if_none) {
-    UpdateCheckResult chk = check_for_update();
-
+//
+// retries/retry_delay_ms: WiFi showing as "associated" doesn't mean DHCP/DNS are
+// done yet, so even after waiting for association the very first check can still
+// fail right after boot - retrying the real check a few times is more reliable than
+// trying to detect "network fully ready" some other way, since the check is its own
+// proof: if it succeeds, the network was genuinely usable at that moment. The manual
+// TOOLS call keeps the defaults (a single attempt, immediate feedback - the user
+// asked for this check right now, so it shouldn't silently retry for half a minute).
+// Shows the confirm/progress/result dialogs for an ALREADY-KNOWN check
+// result - split out of run_update_flow so the boot-time background check
+// (which does its own retrying off the main thread, see g_update_check_th
+// below) can reuse this UI without re-running check_for_update() a second
+// time, redundantly, on the main thread.
+void run_update_flow_for_result(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex, bool silent_if_none, UpdateCheckResult chk) {
     if (chk.kind == UpdateKind::ERR) {
         if (!silent_if_none)
             show_message_dialog(renderer, font_path, bg_tex,
@@ -5275,16 +6470,55 @@ void run_update_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_T
     }
 }
 
-// TOOLS > Download 2-Gamepad Patch: always confirms first (it overwrites device
-// files). Unlike a full/patch update, this doesn't touch launcher.sh or the
-// launcher binary, so there's no need to quit/restart afterward.
-void run_two_gamepad_patch_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
+void run_update_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex, bool silent_if_none, int retries, int retry_delay_ms) {
+    UpdateCheckResult chk;
+    for (int attempt = 0; attempt < retries; attempt++) {
+        chk = check_for_update();
+        if (chk.kind != UpdateKind::ERR) break;
+        if (attempt + 1 < retries) SDL_Delay(retry_delay_ms);
+    }
+    run_update_flow_for_result(renderer, font_path, bg_tex, silent_if_none, chk);
+}
+
+// --- Boot-time update check, off the main thread ---
+// Runs entirely in the background (WiFi-association wait + the same
+// retrying check TOOLS > Check for Updates uses) so the carousel appears
+// immediately at boot instead of waiting up to ~26s for a check that, with
+// no WiFi at all, can never succeed anyway. The main loop polls
+// g_update_check_ready once per frame (cheap) and, the moment it flips,
+// joins the thread and - only if an update was actually found - shows the
+// exact same confirm dialog TOOLS > Check for Updates uses, via
+// run_update_flow_for_result so the already-known result isn't re-checked
+// over the network a second time.
+static std::atomic<bool> g_update_check_ready{false};
+static std::mutex        g_update_check_mutex;
+static UpdateCheckResult  g_update_check_result;
+static std::thread        g_update_check_th;
+
+static void update_check_worker() {
+    for (int waited_ms = 0; waited_ms < 10000 && !wifi_is_associated(); waited_ms += 500)
+        SDL_Delay(500);
+    UpdateCheckResult chk;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        chk = check_for_update();
+        if (chk.kind != UpdateKind::ERR) break;
+        if (attempt + 1 < 5) SDL_Delay(4000);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_update_check_mutex);
+        g_update_check_result = chk;
+    }
+    g_update_check_ready.store(true);
+}
+
+// TOOLS > Download Mame Hotkey Patch: confirms first (it overwrites device files; no restart needed afterward).
+void run_mame_hotkey_patch_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
     bool go = show_message_dialog(renderer, font_path, bg_tex,
-        {"Download and install the 2-gamepad patch?"}, true, "Yes", "No");
+        {"Download and install the MAME hotkey patch?"}, true, "Yes", "No");
     if (!go) return;
 
     show_wait_screen(renderer, font_path, bg_tex, "Downloading patch, please wait...");
-    bool ok = run_two_gamepad_patch_script();
+    bool ok = run_mame_hotkey_patch_script();
 
     if (ok) {
         show_message_dialog(renderer, font_path, bg_tex,
@@ -5295,6 +6529,1156 @@ void run_two_gamepad_patch_flow(SDL_Renderer* renderer, const std::string& font_
     }
 }
 
+// TOOLS > View User Guide: opens the bundled PDF manual with gsg_pdfview. No
+// confirm/wait dialog needed - unlike the patch flows above, this doesn't
+// touch any files, so it either launches instantly or fails silently (same
+// assumption the SD-card build relies on everywhere gsg_pdfview is invoked).
+void run_view_user_guide_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
+#ifdef NATIVE_BASE_PATH
+    show_message_dialog(renderer, font_path, bg_tex,
+        {"The User Guide viewer is only available on the GSG device."}, false, "OK");
+#else
+    system("/sdcard/bin/gsg_pdfview \"/mnt/sdcard/bin/AGSG_CCF_FE/AGSG_CCF_FE_User_Guide.pdf\"");
+#endif
+}
+
+// TOOLS > Connected Controllers: lists the controllers the launcher sees (SDL) as "Pn  vid:pid  name" and lets the user
+// set which one is player 1..5. A picks a row up / drops it, Up/Down move it. On exit the order can be saved:
+//  - <base>/player_order.txt         the order itself (one device key per line), to show it again next time
+//  - <retroarch config dir>/player_order.cfg   RetroArch config with input_playerN_device_reservation_type = "1" and
+//        input_playerN_reserved_device = "<vid:pid>" (or the device name for the GSG's own buttons), for players 1..5.
+//        It has to be passed to RetroArch as an extra --appendconfig (start_local_sd.sh), so that it wins over the
+//        player lines of handheld_mode.cfg / HDMI_mode.cfg.
+// GSG = agpio-keys, Wireless Gamepad 1/2 = the two LiteStar receiver ports (identical vid:pid: their relative order is
+// meaningless), zadc-keys (system keys) is hidden. Everything else (Xbox, Stadia...) keeps its own name.
+struct PadDev { int sdl_idx = 0; std::string vidpid, label, key; int rank = 2; int port = -1; bool fixed = false; };  // fixed: Xbox pad - it always takes the first players (it cannot be moved in the order)
+
+static std::vector<PadDev> pads_connected() { // default order: GSG, wireless receiver ports, then the others (in SDL order)
+    std::vector<PadDev> v;
+    char b[32];
+    int n = SDL_NumJoysticks();
+    for (int i = 0; i < n; i++) {
+        const char* nm = SDL_JoystickNameForIndex(i);
+        std::string name = nm ? nm : "?", low = name;
+        for (auto& c : low) c = (char)tolower((unsigned char)c);
+        if (low.find("zadc") != std::string::npos) continue;
+        PadDev d; d.sdl_idx = i;
+        snprintf(b, sizeof(b), "%04x:%04x", (unsigned)SDL_JoystickGetDeviceVendor(i), (unsigned)SDL_JoystickGetDeviceProduct(i));
+        d.vidpid = b; d.label = name;
+        if (low.find("agpio") != std::string::npos) { d.label = "GSG"; d.key = name; d.rank = 0; }   // matched by name: its vid:pid (0001:0001) is shared with other GSG inputs
+        else if (low.find("litestar") != std::string::npos) { d.label = "Wireless Gamepad"; d.key = d.vidpid; d.rank = 1; }
+        else d.key = d.vidpid;
+        // The OS turns Xbox pads into keyboard input (same keys as the GSG's own buttons): their buttons only work through keyboard bindings
+        // (on players 1 and 2), so an Xbox pad is not moved around: Xbox pads are always the first players, the order applies to the others.
+        if (low.find("x-box") != std::string::npos || low.find("xbox") != std::string::npos) { d.fixed = true; d.rank = -1; }
+        v.push_back(d);
+    }
+    std::stable_sort(v.begin(), v.end(), [](const PadDev& a, const PadDev& c) { return a.rank < c.rank; });
+    return v;
+}
+static void pads_relabel(std::vector<PadDev>& v) { int w = 0; for (auto& d : v) if (d.rank == 1) d.label = "Wireless Gamepad " + std::to_string(++w); }
+static std::string pads_dir() {
+#ifdef NATIVE_BASE_PATH
+    return base_p;
+#else
+    return "/mnt/sdcard/retroarch/config/";
+#endif
+}
+static std::string pads_txt_path() { return base_p + "player_order.txt"; }
+static std::string pads_cfg_path() { return pads_dir() + "player_order.cfg"; }
+static std::vector<std::string> pads_load_saved() {
+    std::vector<std::string> k; std::ifstream f(pads_txt_path()); std::string l;
+    while (std::getline(f, l)) { while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back(); if (!l.empty()) k.push_back(l); }
+    return k;
+}
+// Puts the devices in the order of the preference list (a key matches one device each time it is listed); the rest follow.
+static void pads_apply_order(std::vector<PadDev>& v, const std::vector<std::string>& pref) {
+    std::vector<PadDev> out; std::vector<bool> used(v.size(), false);
+    for (const auto& k : pref)
+        for (size_t i = 0; i < v.size(); i++) if (!used[i] && v[i].key == k) { out.push_back(v[i]); used[i] = true; break; }
+    for (size_t i = 0; i < v.size(); i++) if (!used[i]) out.push_back(v[i]);
+    std::stable_partition(out.begin(), out.end(), [](const PadDev& d) { return d.fixed; });   // Xbox pads first
+    v = out; pads_relabel(v);
+}
+static std::string pads_signature(const std::vector<PadDev>& v) { std::vector<std::string> s; for (auto& d : v) s.push_back(std::to_string(d.sdl_idx) + d.key); std::sort(s.begin(), s.end()); std::string r; for (auto& x : s) r += x + ";"; return r; }
+static std::vector<std::string> pads_keys(const std::vector<PadDev>& v) { std::vector<std::string> k; for (auto& d : v) if (!d.fixed) k.push_back(d.key); return k; }
+static bool pads_any_fixed(const std::vector<PadDev>& v) { for (auto& d : v) if (d.fixed) return true; return false; }
+// RetroArch's udev joypad driver numbers the pads ("ports") in the order of udev's device enumeration, which is sorted by sysfs
+// path (so the wireless receiver, on the USB bus, comes before the GSG's own buttons, and a controller plugged in a lower
+// USB port comes before the receiver). The kernel exposes the same list: the event nodes that have a jsN device, sorted by path.
+// Writing each player's joypad index consistently with this list lets RetroArch's device reservation start from an
+// assignment that is already right, instead of juggling (and sometimes duplicating) indexes taken from another config file.
+static void pads_assign_ports(std::vector<PadDev>& v) {
+    struct Port { std::string path, key; };
+    std::vector<Port> ports;
+    DIR* d = opendir("/sys/class/input");
+    if (d) {
+        struct dirent* e;
+        while ((e = readdir(d)) != NULL) {
+            std::string n = e->d_name;
+            if (n.rfind("event", 0) != 0) continue;
+            std::string base = "/sys/class/input/" + n + "/device";
+            bool has_js = false;
+            DIR* dd = opendir(base.c_str());
+            if (dd) { struct dirent* e2; while ((e2 = readdir(dd)) != NULL) if (strncmp(e2->d_name, "js", 2) == 0 && isdigit((unsigned char)e2->d_name[2])) has_js = true; closedir(dd); }
+            if (!has_js) continue;
+            auto rd = [](const std::string& f) { std::ifstream in(f); std::string x; std::getline(in, x); while (!x.empty() && (x.back() == '\n' || x.back() == '\r' || x.back() == ' ')) x.pop_back(); return x; };
+            std::string name = rd(base + "/name"), low = name;
+            for (auto& c : low) c = (char)tolower((unsigned char)c);
+            unsigned vid = (unsigned)strtoul(rd(base + "/id/vendor").c_str(), nullptr, 16), pid = (unsigned)strtoul(rd(base + "/id/product").c_str(), nullptr, 16);
+            char b[32]; snprintf(b, sizeof(b), "%04x:%04x", vid, pid);
+            char rp[PATH_MAX];
+            if (!realpath(("/sys/class/input/" + n).c_str(), rp)) continue;
+            ports.push_back({rp, low.find("agpio") != std::string::npos ? name : std::string(b)});
+        }
+        closedir(d);
+    }
+    std::sort(ports.begin(), ports.end(), [](const Port& a, const Port& c) { return a.path < c.path; });
+    std::vector<bool> used(ports.size(), false);
+    for (auto& r : v) {
+        r.port = -1;
+        for (size_t i = 0; i < ports.size(); i++) if (!used[i] && ports[i].key == r.key) { used[i] = true; r.port = (int)i; break; }
+    }
+}
+// Writes the RetroArch extra config for the players 1..5: the devices in v (already in player order, ports assigned).
+// With an Xbox connected (xbox_mode) the Xbox pads are the first entries of v (fixed): players 1.. (joypad index only, analog stick as d-pad,
+// keyboard bindings on player 1, and on player 2 with two Xbox pads); the other pads follow in the saved order.
+// Settings that differ between "Xbox" and "normal" mode and are not part of the player order. RetroArch saves its whole configuration
+// (appended files included) in retroarch.cfg when it exits, so a value set by the Xbox mode file ("enter" as menu key, analog stick as
+// d-pad) would stay there for good: write the right ones at every launch, so the mode files do not have to carry them.
+static void pads_write_mode_settings(std::ofstream& c, bool xbox_mode, const std::vector<PadDev>& v) {
+    c << "input_menu_toggle = \"" << (xbox_mode ? "enter" : "q") << "\"\n";   // the wireless gamepads' Settings button reaches RetroArch as this key
+    // Analog stick as d-pad (mode 3) on the Xbox players only (they are the first ones); 0 on every other player
+    for (int p = 1; p <= 5; p++) c << "input_player" << p << "_analog_dpad_mode = \"" << ((p <= (int)v.size() && v[p - 1].fixed) ? 3 : 0) << "\"\n";
+}
+static bool pads_write_cfg(const std::vector<PadDev>& v, bool xbox_mode) {
+    std::ofstream c(pads_cfg_path());
+    if (!c) return false;
+    std::vector<bool> taken(32, false);
+    for (int p = 0; p < 5 && p < (int)v.size(); p++) if (v[p].port >= 0 && v[p].port < 32) taken[v[p].port] = true;
+    int spare = 0;
+    c << "# Written by the launcher (TOOLS > Connected Controllers). Passed to RetroArch as an extra --appendconfig.\n";
+    pads_write_mode_settings(c, xbox_mode, v);
+    for (int p = 1; p <= 5; p++) {
+        bool has = p <= (int)v.size();
+        bool xb_player = has && v[p - 1].fixed;   // Xbox: no reservation, the joypad index alone (as in handheld_mode_xbox.cfg)
+        c << "input_player" << p << "_device_reservation_type = \"" << ((has && !xb_player) ? 1 : 0) << "\"\n";
+        c << "input_player" << p << "_reserved_device = \"" << ((has && !xb_player) ? v[p - 1].key : std::string()) << "\"\n";
+        int idx = has ? v[p - 1].port : -1;
+        if (idx < 0) { while (spare < 31 && taken[spare]) spare++; idx = spare; taken[spare] = true; }  // keep the indexes a permutation: no two players on the same port
+        c << "input_player" << p << "_joypad_index = \"" << idx << "\"\n";
+    }
+    // RetroArch's reset button is read from the pad of player 1: button 15 on the GSG's own buttons, 16 on the wireless gamepad (as in
+    // handheld_mode.cfg / handheld_mode_mouse_index_0.cfg). Left at 15, a wireless gamepad as player 1 would lose its Select/credit button.
+    if (!v.empty() && (v[0].rank == 0 || v[0].fixed)) c << "input_reset_btn = \"15\"\n";
+    else if (!v.empty() && v[0].rank == 1) c << "input_reset_btn = \"16\"\n";
+    // Mouse (trackball) index of each player, as in handheld_mode.cfg: RetroArch numbers the mice as wireless pad 1 = 0, the GSG's own
+    // trackball = 1, wireless pad 2 = 2. With an Xbox as player 1 the trackball goes to player 1 (as in handheld_mode_xbox.cfg). Players with
+    // any other controller (or none) get unused indexes, so no two players share a mouse.
+    {
+        bool xb_first = xbox_mode && !v.empty() && v[0].fixed;
+        int wl = 0, spare_m = 3;
+        for (int p = 1; p <= 5; p++) {
+            int m = -1;
+            if (p == 1 && xb_first) m = 1;
+            else if (p <= (int)v.size()) {
+                if (v[p - 1].rank == 0 && !xb_first) m = 1;
+                else if (v[p - 1].rank == 1) { if (wl == 0) m = 0; else if (wl == 1) m = 2; wl++; }
+            }
+            if (m < 0) m = spare_m++;
+            c << "input_player" << p << "_mouse_index = \"" << m << "\"\n";
+        }
+    }
+    // Keyboard bindings. The GSG's buttons, the wireless receiver and the Xbox pads all show up to the system as keyboards, so a keyboard
+    // binding on a player makes all of them drive that player. Off ("nul") for every player, except the Xbox players: the Xbox buttons only
+    // work through keyboard bindings, so they are kept (as in handheld_mode_xbox.cfg) on player 1, and on player 2 too with two Xbox pads.
+    static const char* kb[]    = {"a", "b", "x", "y", "l", "r", "up", "down", "left", "right", "select", "start"};
+    static const char* xb_key[] = {"b", "a", "y", "x", "l", "r", "up", "down", "left", "right", "rshift", "end"};
+    int n_xbox = 0; for (auto& d : v) if (d.fixed) n_xbox++;
+    int kb_players = (xbox_mode && n_xbox > 0) ? (n_xbox >= 2 ? 2 : 1) : 0;
+    for (int p = 1; p <= 5; p++)
+        for (int k = 0; k < 12; k++) c << "input_player" << p << "_" << kb[k] << " = \"" << (p <= kb_players ? xb_key[k] : "nul") << "\"\n";
+    return (bool)c;
+}
+static bool pads_save(std::vector<PadDev> v) {
+    bool xb = pads_any_fixed(v);
+    { std::ofstream t(pads_txt_path()); if (!t) return false; for (auto& d : v) if (!d.fixed) t << d.key << "\n"; if (!t) return false; }   // the saved order lists the movable pads only
+    pads_assign_ports(v);
+    return pads_write_cfg(v, xb);
+}
+// Called right before a game starts: the saved order is applied to the controllers connected NOW (a saved device that is
+// unplugged is skipped, no empty player slot is left) and the joypad indexes are computed from the current USB layout.
+void pads_refresh_cfg_for_launch() {
+    std::vector<PadDev> v = pads_connected();
+    bool xb = pads_any_fixed(v);
+    std::vector<std::string> saved = pads_load_saved();
+    if (saved.empty() && !xb) {   // no order to apply (the mode files choose the players), but the mode settings and the neutral players 3-5 are still written
+        std::ofstream c(pads_cfg_path());
+        if (!c) { remove(pads_cfg_path().c_str()); return; }
+        c << "# Written by the launcher. No player order saved: only the settings below are applied.\n";
+        pads_write_mode_settings(c, false, std::vector<PadDev>());
+        for (int p = 3; p <= 5; p++) { c << "input_player" << p << "_device_reservation_type = \"0\"\n"; c << "input_player" << p << "_reserved_device = \"\"\n"; }
+        static const char* kb[] = {"a", "b", "x", "y", "l", "r", "up", "down", "left", "right", "select", "start"};
+        for (int p = 1; p <= 5; p++) for (const char* k : kb) c << "input_player" << p << "_" << k << " = \"nul\"\n";
+        return;
+    }
+    pads_apply_order(v, saved);   // Xbox pads first, then the others in the saved order
+    pads_assign_ports(v);
+    pads_write_cfg(v, xb);
+}
+
+void run_joypads_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
+    if (font_cache.find(18) == font_cache.end()) font_cache[18] = ttf_open_font(font_path, 18);
+    if (font_cache.find(24) == font_cache.end()) font_cache[24] = ttf_open_font(font_path, 24);
+    TTF_Font* f18 = font_cache.count(18) ? font_cache[18] : nullptr;
+    TTF_Font* f24 = font_cache.count(24) ? font_cache[24] : nullptr;
+    if (!f18) return;
+    const int MAX_PLAYERS = 5;
+    std::vector<PadDev> rows = pads_connected();
+    pads_apply_order(rows, pads_load_saved());
+    std::vector<std::string> initial = pads_keys(rows);
+    std::string sig = pads_signature(rows);
+    Uint32 next_refresh = SDL_GetTicks() + 1000;
+    int sel = 0, scroll = 0;
+    bool picked = false;
+    bool open = true;
+    SDL_Event ev;
+    Uint32 next_input = SDL_GetTicks() + 250;
+    auto changed = [&]() { return pads_keys(rows) != initial; };
+    auto close_flow = [&]() {
+        if (changed()) {
+            bool yes = show_message_dialog(renderer, font_path, bg_tex, {"Save the new player order?"}, true, "Save", "Discard");
+            if (yes) {
+                if (pads_save(rows)) { initial = pads_keys(rows); }
+                else show_message_dialog(renderer, font_path, bg_tex, {"Could not save the player order.", "Check that " + pads_dir() + " exists."}, false, "OK");
+            }
+        }
+        open = false;
+    };
+    while (open) {
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) { open = false; break; }
+            if (ev.type == SDL_JOYDEVICEADDED) SDL_JoystickOpen(ev.jdevice.which);
+#ifdef NATIVE_BASE_PATH
+            if (ev.type == SDL_KEYDOWN) {
+                int vbtn = -1;
+                switch (ev.key.keysym.sym) {
+                    case SDLK_UP:     vbtn = 29; break;
+                    case SDLK_DOWN:   vbtn = 32; break;
+                    case SDLK_LEFT:   vbtn = 30; break;
+                    case SDLK_RIGHT:  vbtn = 31; break;
+                    case SDLK_a: case SDLK_RETURN: vbtn = 1; break;
+                    case SDLK_x:      vbtn = 0; break;
+                    case SDLK_b: case SDLK_ESCAPE: vbtn = 3; break;
+                    default: break;
+                }
+                if (vbtn >= 0 && SDL_GetTicks() >= next_input) {
+                    if (g_portrait && vbtn >= 29 && vbtn <= 32) vbtn = portrait_dpad(vbtn);
+                    SDL_Event fake; SDL_memset(&fake, 0, sizeof(fake));
+                    fake.type = SDL_JOYBUTTONDOWN; fake.jbutton.button = (Uint8)vbtn; fake.jbutton.padding1 = PORT_FAKE_MARK;
+                    SDL_PushEvent(&fake);
+                }
+            }
+#endif
+            if (ev.type == SDL_JOYBUTTONDOWN) {
+                if (SDL_GetTicks() < next_input) continue;
+                int btn = ev.jbutton.button;
+                int n = (int)rows.size();
+                if (btn == 3 || btn == 6) { play_sound(s_back); if (picked) picked = false; else close_flow(); next_input = SDL_GetTicks() + 200; }
+                else if (btn == 1 && n > 0) { if (!rows[sel].fixed) { picked = !picked; play_sound(s_enter); } }
+                else if (btn == 0) {
+                    if (show_message_dialog(renderer, font_path, bg_tex, {"Restore the default player order?", "(Xbox first, then the GSG, the wireless gamepads and the others)"}, true, "Yes", "No")) {
+                        remove(pads_txt_path().c_str()); remove(pads_cfg_path().c_str());
+                        rows = pads_connected(); pads_relabel(rows); initial = pads_keys(rows); sel = 0; picked = false;
+                    }
+                    next_input = SDL_GetTicks() + 250;
+                }
+                else if ((btn == 29 || btn == 30) && sel > 0) {
+                    if (picked) { if (rows[sel - 1].fixed) continue; std::swap(rows[sel], rows[sel - 1]); pads_relabel(rows); }
+                    sel--; play_sound(s_click);
+                }
+                else if ((btn == 32 || btn == 31) && sel < n - 1) {
+                    if (picked) { if (rows[sel + 1].fixed) continue; std::swap(rows[sel], rows[sel + 1]); pads_relabel(rows); }
+                    sel++; play_sound(s_click);
+                }
+            }
+        }
+        if (SDL_GetTicks() >= next_refresh) { // hot-plug: keep the order being edited, add/remove the devices that came/went
+            next_refresh = SDL_GetTicks() + 1000;
+            std::vector<PadDev> cur = pads_connected();
+            if (pads_signature(cur) != sig) {
+                std::vector<std::string> pend = pads_keys(rows);
+                pads_apply_order(cur, pend);
+                rows = cur; sig = pads_signature(rows);
+                if (sel >= (int)rows.size()) sel = std::max(0, (int)rows.size() - 1);
+                picked = false;
+            }
+        }
+
+        int win_w = 0, win_h = 0;
+        SDL_RenderGetLogicalSize(renderer, &win_w, &win_h);
+        if (win_w <= 0 || win_h <= 0) SDL_GetRendererOutputSize(renderer, &win_w, &win_h);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        if (bg_tex) { SDL_Rect bgr = {0, 0, win_w, win_h}; SDL_RenderCopy(renderer, bg_tex, NULL, &bgr); }
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_overlay.r, theme_cfg.menu_overlay.g, theme_cfg.menu_overlay.b, theme_cfg.menu_overlay.a);
+        SDL_RenderFillRect(renderer, NULL);
+
+        int row_h = 30, title_h = 50, foot_h = 110;
+        int bw = std::min(win_w - 30, 860), bh = std::min(win_h - 40, 520);
+        int bx = (win_w - bw) / 2, by = (win_h - bh) / 2;
+        int visible = std::max(1, (bh - title_h - foot_h) / row_h);
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + visible) scroll = sel - visible + 1;
+        SDL_Rect box = {bx, by, bw, bh};
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_box_bg.r, theme_cfg.menu_box_bg.g, theme_cfg.menu_box_bg.b, theme_cfg.menu_box_bg.a);
+        SDL_RenderFillRect(renderer, &box);
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_box_border.r, theme_cfg.menu_box_border.g, theme_cfg.menu_box_border.b, theme_cfg.menu_box_border.a);
+        SDL_RenderDrawRect(renderer, &box);
+
+        auto text = [&](TTF_Font* fnt, const std::string& str, SDL_Color c, int x, int y, int maxw, bool center) {
+            if (!fnt || str.empty()) return;
+            SDL_Surface* s = ttf_render_text_blended(fnt, str, c);
+            if (!s) return;
+            SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+            if (t) {
+                int w = std::min(s->w, maxw);
+                SDL_Rect src = {0, 0, w, s->h};
+                SDL_Rect r = {center ? x - w / 2 : x, y, w, s->h};
+                SDL_RenderCopy(renderer, t, &src, &r);
+                SDL_DestroyTexture(t);
+            }
+            SDL_FreeSurface(s);
+        };
+        text(f24 ? f24 : f18, "Connected Controllers", theme_cfg.menu_item_selected, bx + bw / 2, by + 12, bw - 20, true);
+        if (rows.empty()) text(f18, "(no controllers connected)", theme_cfg.menu_item_normal, bx + 20, by + title_h, bw - 40, false);
+        for (int i = 0; i < visible && scroll + i < (int)rows.size(); i++) {
+            int idx = scroll + i, ry = by + title_h + i * row_h;
+            if (idx == sel) {
+                SDL_Rect hl = {bx + 8, ry - 3, bw - 16, row_h - 2};
+                SDL_Color hc = theme_cfg.menu_highlight;
+                if (picked) { hc.r = (Uint8)std::min(255, hc.r + 40); hc.g = (Uint8)std::min(255, hc.g + 40); hc.b = (Uint8)std::min(255, hc.b + 40); }
+                SDL_SetRenderDrawColor(renderer, hc.r, hc.g, hc.b, hc.a);
+                SDL_RenderFillRect(renderer, &hl);
+            }
+            SDL_Color c = (idx == sel) ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
+            bool fx = rows[idx].fixed;
+            std::string pl = (idx < MAX_PLAYERS) ? "P" + std::to_string(idx + 1) : "--";
+            if (fx && idx != sel) c = theme_cfg.menu_hint;
+            text(f18, pl, c, bx + 24, ry, 50, false);
+            text(f18, rows[idx].vidpid, c, bx + 84, ry, 120, false);
+            text(f18, rows[idx].label + (fx ? "   (fixed)" : (idx == sel && picked ? "   <  >" : "")), c, bx + 210, ry, bw - 230, false);
+        }
+        if (pads_any_fixed(rows)) {
+            text(f18, "Xbox controllers always take the first players.", theme_cfg.menu_hint, bx + bw / 2, by + bh - foot_h, bw - 40, true);
+            text(f18, "The order applies to the other controllers.", theme_cfg.menu_hint, bx + bw / 2, by + bh - foot_h + 22, bw - 40, true);
+        }
+        if ((int)rows.size() > MAX_PLAYERS) text(f18, "Only the first 5 controllers get a player number.", theme_cfg.menu_hint, bx + bw / 2, by + bh - foot_h + 46, bw - 40, true);
+        text(f18, picked ? "[Up/Down] Move   [A] Drop   [B] Cancel move" : "[Up/Down] Select   [A] Pick up   [X] Default order   [B] Back",
+             theme_cfg.menu_hint, bx + bw / 2, by + bh - 36, bw - 40, true);
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16);
+    }
+    SDL_PumpEvents(); // flush so the closing press does not leak into the TOOLS menu
+}
+
+// TOOLS > File Manager: runs the standalone SDL2 file manager gsg-fm (/mnt/sdcard/bin/File Manager/gsg-fm) and
+// waits for it to exit, same way the User Guide viewer is run. The input events the launcher missed while it was
+// waiting (the buttons pressed inside the file manager) are flushed on return, or they would be replayed as
+// launcher button presses (the TOOLS menu would run the next tool, close itself, etc).
+void run_file_manager_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
+#ifdef NATIVE_BASE_PATH
+    show_message_dialog(renderer, font_path, bg_tex,
+        {"The File Manager is only available on the GSG device."}, false, "OK");
+#else
+    if (access("/mnt/sdcard/bin/File Manager/gsg-fm", F_OK) != 0) {
+        show_message_dialog(renderer, font_path, bg_tex,
+            {"File Manager not found.", "Expected: /mnt/sdcard/bin/File Manager/gsg-fm"}, false, "OK");
+        return;
+    }
+    system("cd \"/mnt/sdcard/bin/File Manager\" && ./gsg-fm");
+    SDL_Window* win = SDL_GetWindowFromID(1);   // (SDL_RenderGetWindow needs SDL >= 2.0.22: the ARM build image has an older SDL2)
+    if (win) SDL_RaiseWindow(win);
+    SDL_Delay(150);
+    SDL_PumpEvents();
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+#endif
+}
+
+// Copies every file under /mnt/sdcard/backup/ (created by the SD card patch
+// system - the pre-patch originals) back into the matching path under
+// /mnt/sdcard/, overwriting whatever the patch put there, EXCEPT:
+// - retroarch/config/retroarch.cfg, which must never be restored this way
+//   (it would clobber the user's current RetroArch settings, including
+//   whatever RetroAchievements credentials were just set from SYSTEM)
+// - start_local_sd.sh (NOT start_local_sd_custom.sh, which should still be
+//   restored - the two are different files with different roles)
+// Writes the copy logic to a temp shell script rather than a single
+// system() line, since the find+cp-with-exclusions command is easier to
+// get right and read as a small script than as one escaped one-liner.
+static bool run_restore_backup_script() {
+#ifdef NATIVE_BASE_PATH
+    return false;
+#else
+    {
+        std::ofstream f("/tmp/restore_backup.sh");
+        if (!f.is_open()) return false;
+        f << "#!/bin/sh\n";
+        f << "cd /mnt/sdcard/backup || exit 1\n";
+        f << "find . -type f ! -path './retroarch/config/retroarch.cfg' ! -path './start_local_sd.sh' | while read -r rel; do\n";
+        f << "    dest=\"/mnt/sdcard/${rel#./}\"\n";
+        f << "    mkdir -p \"$(dirname \"$dest\")\"\n";
+        f << "    cp -f \"$rel\" \"$dest\"\n";
+        f << "done\n";
+    }
+    int rc = system("sh /tmp/restore_backup.sh");
+    return rc == 0;
+#endif
+}
+
+// TOOLS > Restore Custom Settings from Backup: always confirms first (overwrites whatever
+// the last SD card patch replaced). Same confirm/wait/result shape as the
+// patch flows above.
+void run_restore_backup_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
+    bool go = show_message_dialog(renderer, font_path, bg_tex,
+        {"Restore original files from /mnt/sdcard/backup?",
+         "This overwrites files replaced by the last patch."}, true, "Yes", "No");
+    if (!go) return;
+
+    show_wait_screen(renderer, font_path, bg_tex, "Restoring backup, please wait...");
+    bool ok = run_restore_backup_script();
+
+    if (ok) {
+        show_message_dialog(renderer, font_path, bg_tex,
+            {"Backup restored!"}, false, "OK");
+    } else {
+        show_message_dialog(renderer, font_path, bg_tex,
+            {"Restore failed.", "Check that /mnt/sdcard/backup exists."}, false, "OK");
+    }
+}
+
+// ======================== TAB SYSTEM: WiFi scan/connect ========================
+
+// Snapshot of /oem/wpa_supplicant.conf taken right before trying a new
+// network, so a wrong password can be rolled back instead of leaving WiFi
+// worse off than it was before the attempt.
+static void wifi_backup_conf() {
+#ifndef NATIVE_BASE_PATH
+    system("cp -f /oem/wpa_supplicant.conf /oem/wpa_supplicant.conf.bak 2>/dev/null");
+#endif
+}
+
+static void wifi_restore_conf() {
+#ifndef NATIVE_BASE_PATH
+    system("cp -f /oem/wpa_supplicant.conf.bak /oem/wpa_supplicant.conf 2>/dev/null");
+#endif
+}
+
+// Whether `ssid` already has a network={} block in /oem/wpa_supplicant.conf,
+// so run_wifi_network_flow can try the saved password first instead of
+// always prompting for one.
+static bool wifi_network_known(const std::string& ssid) {
+#ifndef NATIVE_BASE_PATH
+    std::ifstream in("/oem/wpa_supplicant.conf");
+    std::string line;
+    std::string needle = "ssid=\"" + ssid + "\"";
+    while (std::getline(in, line)) {
+        if (line.find(needle) != std::string::npos) return true;
+    }
+#endif
+    return false;
+}
+
+// Writes a network={} block for `ssid` into /oem/wpa_supplicant.conf - the
+// real, persistent config the boot script (S66load_wifi_modules) launches
+// wpa_supplicant against. Other blocks (including the factory BSSID-pinned
+// ones already found on this device) are left untouched; if this ssid
+// already has a block, it's replaced (not skipped) so re-entering a
+// password for a known network actually updates it instead of silently
+// keeping the old one.
+static void wifi_save_credentials(const std::string& ssid, const std::string& password) {
+#ifndef NATIVE_BASE_PATH
+    std::string needle = "ssid=\"" + ssid + "\"";
+    std::vector<std::string> kept;
+    {
+        std::ifstream in("/oem/wpa_supplicant.conf");
+        std::string line;
+        std::vector<std::string> block;
+        bool in_block = false;
+        bool block_matches = false;
+        while (std::getline(in, line)) {
+            if (!in_block) {
+                if (line.find("network={") != std::string::npos) {
+                    in_block = true;
+                    block.clear();
+                    block.push_back(line);
+                    block_matches = false;
+                } else {
+                    kept.push_back(line);
+                }
+            } else {
+                block.push_back(line);
+                if (line.find(needle) != std::string::npos) block_matches = true;
+                if (line.find('}') != std::string::npos) {
+                    in_block = false;
+                    if (!block_matches) {
+                        for (size_t i = 0; i < block.size(); i++) kept.push_back(block[i]);
+                    }
+                    // block_matches: drop it - a fresh block with the new
+                    // password is appended below instead.
+                }
+            }
+        }
+        if (in_block) for (size_t i = 0; i < block.size(); i++) kept.push_back(block[i]); // malformed/unterminated - keep as-is
+    }
+
+    std::ofstream f("/oem/wpa_supplicant.conf");
+    if (f.is_open()) {
+        for (size_t i = 0; i < kept.size(); i++) f << kept[i] << "\n";
+        f << "\nnetwork={\n";
+        f << "\tssid=\"" << ssid << "\"\n";
+        f << "\tpsk=\"" << password << "\"\n";
+        f << "\tkey_mgmt=WPA-PSK\n";
+        f << "}\n";
+    }
+#endif
+}
+
+// Triggers a scan and reads back the results via wpa_cli, same tool
+// wifi_toggle already uses for status (see its "wpa_cli status" strings).
+// scan_results is tab-separated: bssid / frequency / signal level / flags /
+// ssid - the ssid is whatever remains after the 4th tab, which keeps SSIDs
+// containing spaces intact (splitting on whitespace generally would not).
+// Open/hidden networks and duplicate SSIDs from multiple APs are collapsed
+// to one entry each (nothing in this flow needs to tell APs with the same
+// SSID apart).
+static std::vector<std::string> wifi_scan_networks() {
+    std::vector<std::string> result;
+#ifdef NATIVE_BASE_PATH
+    return result;
+#else
+    system("wpa_cli -i wlan0 scan >/dev/null 2>&1");
+    SDL_Delay(2500); // let the radio finish scanning before reading results
+    FILE* f = popen("wpa_cli -i wlan0 scan_results 2>/dev/null", "r");
+    if (!f) return result;
+    char buf[512];
+    bool first_line = true;
+    while (fgets(buf, sizeof(buf), f)) {
+        std::string line(buf);
+        if (first_line) { first_line = false; continue; } // header row
+        size_t pos = 0;
+        int tabs = 0;
+        while (tabs < 4 && pos != std::string::npos) {
+            pos = line.find('\t', pos);
+            if (pos != std::string::npos) { pos++; tabs++; }
+        }
+        if (tabs < 4) continue;
+        std::string ssid = line.substr(pos);
+        while (!ssid.empty() && (ssid.back() == '\n' || ssid.back() == '\r')) ssid.pop_back();
+        if (ssid.empty()) continue;
+        if (std::find(result.begin(), result.end(), ssid) == result.end()) result.push_back(ssid);
+    }
+    pclose(f);
+    std::sort(result.begin(), result.end());
+    return result;
+#endif
+}
+
+// Scrollable network picker, same modal-loop shape as show_message_dialog
+// (its own event/render loop, dimmed carousel background + themed panel).
+// Returns the chosen index into `networks`, or -1 if the user backed out.
+static int show_network_list(SDL_Renderer* renderer, const std::string& font_path,
+                              SDL_Texture* bg_tex, const std::vector<std::string>& networks) {
+    if (font_cache.find(20) == font_cache.end()) font_cache[20] = ttf_open_font(font_path, 20);
+    if (font_cache.find(24) == font_cache.end()) font_cache[24] = ttf_open_font(font_path, 24);
+    TTF_Font* f20 = font_cache.count(20) ? font_cache[20] : nullptr;
+    TTF_Font* f24 = font_cache.count(24) ? font_cache[24] : nullptr;
+    if (!f20 && !f24) return -1;
+    if (networks.empty()) return -1;
+
+    int sel = 0, scroll = 0;
+    const int max_visible = 8;
+    int result = -1;
+    bool open = true;
+    SDL_Event ev;
+    Uint32 next_input = SDL_GetTicks() + 250;
+
+    while (open) {
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) { open = false; break; }
+            if (ev.type == SDL_JOYDEVICEADDED) SDL_JoystickOpen(ev.jdevice.which);
+#ifdef NATIVE_BASE_PATH
+            if (ev.type == SDL_KEYDOWN) {
+                int vbtn = -1;
+                switch (ev.key.keysym.sym) {
+                    case SDLK_UP:     vbtn = 29; break;
+                    case SDLK_DOWN:   vbtn = 32; break;
+                    case SDLK_a: case SDLK_RETURN: vbtn = 1; break;
+                    case SDLK_b: case SDLK_ESCAPE: vbtn = 3; break;
+                    default: break;
+                }
+                if (vbtn >= 0 && SDL_GetTicks() >= next_input) {
+                    SDL_Event fake; SDL_memset(&fake, 0, sizeof(fake));
+                    fake.type = SDL_JOYBUTTONDOWN; fake.jbutton.button = (Uint8)vbtn;
+                    SDL_PushEvent(&fake);
+                }
+            }
+#endif
+            if (ev.type == SDL_JOYBUTTONDOWN) {
+                if (SDL_GetTicks() < next_input) continue;
+                int btn = ev.jbutton.button;
+                if (btn == 29 || btn == 30) {
+                    sel = (sel - 1 + (int)networks.size()) % (int)networks.size();
+                    if (sel < scroll) scroll = sel;
+                    if (sel >= scroll + max_visible) scroll = sel - max_visible + 1;
+                    play_sound(s_click);
+                    next_input = SDL_GetTicks() + 150;
+                } else if (btn == 32 || btn == 31) {
+                    sel = (sel + 1) % (int)networks.size();
+                    if (sel < scroll) scroll = 0;
+                    if (sel >= scroll + max_visible) scroll = sel - max_visible + 1;
+                    play_sound(s_click);
+                    next_input = SDL_GetTicks() + 150;
+                } else if (btn == 1) { result = sel; open = false; play_sound(s_enter); }
+                else if (btn == 3 || btn == 6) { result = -1; open = false; play_sound(s_back); }
+            }
+        }
+
+        int win_w = 0, win_h = 0;
+        SDL_RenderGetLogicalSize(renderer, &win_w, &win_h);
+        if (win_w <= 0 || win_h <= 0) SDL_GetRendererOutputSize(renderer, &win_w, &win_h);
+
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        if (bg_tex) { SDL_Rect bgr = {0, 0, win_w, win_h}; SDL_RenderCopy(renderer, bg_tex, NULL, &bgr); }
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_overlay.r, theme_cfg.menu_overlay.g, theme_cfg.menu_overlay.b, theme_cfg.menu_overlay.a);
+        SDL_RenderFillRect(renderer, NULL);
+
+        int row_h = 34;
+        int visible = std::min((int)networks.size(), max_visible);
+        int bw = std::min(win_w - 60, 520);
+        int bh = 70 + visible * row_h + 40;
+        int bx = (win_w - bw) / 2, by = (win_h - bh) / 2;
+        SDL_Rect box = {bx, by, bw, bh};
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_box_bg.r, theme_cfg.menu_box_bg.g, theme_cfg.menu_box_bg.b, theme_cfg.menu_box_bg.a);
+        SDL_RenderFillRect(renderer, &box);
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_box_border.r, theme_cfg.menu_box_border.g, theme_cfg.menu_box_border.b, theme_cfg.menu_box_border.a);
+        SDL_RenderDrawRect(renderer, &box);
+
+        if (f24) {
+            SDL_Surface* s = ttf_render_text_blended(f24, "Select a network", theme_cfg.menu_item_selected);
+            if (s) {
+                SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                if (t) { SDL_Rect r = {bx + bw/2 - s->w/2, by + 14, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                SDL_FreeSurface(s);
+            }
+        }
+
+        int start_y = by + 56;
+        for (int i = scroll; i < std::min(scroll + max_visible, (int)networks.size()); i++) {
+            int ry = start_y + (i - scroll) * row_h;
+            if (i == sel) {
+                SDL_Rect hl = {bx + 8, ry - 4, bw - 16, row_h - 4};
+                SDL_SetRenderDrawColor(renderer, theme_cfg.menu_highlight.r, theme_cfg.menu_highlight.g, theme_cfg.menu_highlight.b, theme_cfg.menu_highlight.a);
+                SDL_RenderFillRect(renderer, &hl);
+            }
+            SDL_Color lc = (i == sel) ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
+            if (f20) {
+                SDL_Surface* s = ttf_render_text_blended(f20, networks[i], lc);
+                if (s) {
+                    SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                    if (t) { SDL_Rect r = {bx + 20, ry + row_h/2 - s->h/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                    SDL_FreeSurface(s);
+                }
+            }
+        }
+
+        if (f20) {
+            SDL_Surface* s = ttf_render_text_blended(f20, "[A] Select  [B] Cancel", theme_cfg.menu_hint);
+            if (s) {
+                SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                if (t) { SDL_Rect r = {bx + bw/2 - s->w/2, by + bh - s->h - 12, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                SDL_FreeSurface(s);
+            }
+        }
+
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16);
+    }
+    return result;
+}
+
+// Grid-based on-screen keyboard for password entry (the device has no
+// physical keyboard) - same 6-row layout as the GSG system's own virtual
+// keyboard (not otherwise reachable from the Launcher). D-pad navigates
+// cells, A presses the highlighted key (inserts a char, or triggers
+// SHIFT/SPACE/BKSP/RETURN), B/X cancels outright, same as everywhere else
+// in the launcher. Returns true and fills out_text only when RETURN was
+// pressed; leaves out_text untouched on cancel.
+static bool show_virtual_keyboard(SDL_Renderer* renderer, const std::string& font_path,
+                                   SDL_Texture* bg_tex, const std::string& prompt,
+                                   std::string& out_text, bool mask) {
+    if (font_cache.find(18) == font_cache.end()) font_cache[18] = ttf_open_font(font_path, 18);
+    if (font_cache.find(20) == font_cache.end()) font_cache[20] = ttf_open_font(font_path, 20);
+    TTF_Font* f18 = font_cache.count(18) ? font_cache[18] : nullptr;
+    TTF_Font* f20 = font_cache.count(20) ? font_cache[20] : nullptr;
+    if (!f18 && !f20) return false;
+
+    // Same 6-row layout as the GSG device's own system virtual keyboard
+    // (not otherwise reachable from the Launcher - reproduced here key for
+    // key, rows top to bottom, straight from the user's own read-out of the
+    // real thing). Rows 0-3 are a full 10-column alphabet/digit/symbol
+    // grid; row 4 is 9 punctuation keys plus BKSP as its 10th cell; row 5
+    // is the 3 wide action keys (SHIFT/SPACE/RETURN).
+    static const char* ROW_LOWER[4] = { "1234567890", "abcdefghij", "klmnopqrst", "uvwxyz`<>/" };
+    static const char* ROW_UPPER[4] = { "!@#$%^&*()", "ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ~<>?" };
+    static const char* ROW4_LOWER = "_=[]\\;',.";
+    static const char* ROW4_UPPER = "-+{}|:\",.";
+    static const char* ACTION_ROW[3] = {"SHIFT", "SPACE", "RETURN"};
+
+    bool shift = false;
+    int cur_row = 1, cur_col = 0; // start on the letters row
+    std::string text = out_text;
+    bool result = false;
+    bool open = true;
+    SDL_Event ev;
+    Uint32 next_input = SDL_GetTicks() + 250;
+
+    auto row_len = [&](int r) -> int { return (r <= 4) ? 10 : 3; };
+    auto cell_label = [&](int r, int c) -> std::string {
+        if (r <= 3) return std::string(1, shift ? ROW_UPPER[r][c] : ROW_LOWER[r][c]);
+        if (r == 4) {
+            if (c == 9) return "BKSP";
+            return std::string(1, shift ? ROW4_UPPER[c] : ROW4_LOWER[c]);
+        }
+        return ACTION_ROW[c];
+    };
+
+    while (open) {
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) { open = false; break; }
+            if (ev.type == SDL_JOYDEVICEADDED) SDL_JoystickOpen(ev.jdevice.which);
+#ifdef NATIVE_BASE_PATH
+            if (ev.type == SDL_KEYDOWN) {
+                int vbtn = -1;
+                switch (ev.key.keysym.sym) {
+                    case SDLK_UP:     vbtn = 29; break;
+                    case SDLK_LEFT:   vbtn = 30; break;
+                    case SDLK_RIGHT:  vbtn = 31; break;
+                    case SDLK_DOWN:   vbtn = 32; break;
+                    case SDLK_a: case SDLK_RETURN:  vbtn = 1; break;
+                    case SDLK_b: case SDLK_ESCAPE:  vbtn = 3; break;
+                    case SDLK_x:                     vbtn = 0; break;
+                    default: break;
+                }
+                if (vbtn >= 0 && SDL_GetTicks() >= next_input) {
+                    SDL_Event fake; SDL_memset(&fake, 0, sizeof(fake));
+                    fake.type = SDL_JOYBUTTONDOWN; fake.jbutton.button = (Uint8)vbtn;
+                    SDL_PushEvent(&fake);
+                }
+            }
+#endif
+            if (ev.type == SDL_JOYBUTTONDOWN) {
+                if (SDL_GetTicks() < next_input) continue;
+                int btn = ev.jbutton.button;
+                if (btn == 29) {
+                    cur_row = (cur_row - 1 + 6) % 6;
+                    cur_col = (cur_row == 5) ? 0 : std::min(cur_col, row_len(cur_row) - 1);
+                    play_sound(s_click); next_input = SDL_GetTicks() + 150;
+                } else if (btn == 32) {
+                    cur_row = (cur_row + 1) % 6;
+                    cur_col = (cur_row == 5) ? 0 : std::min(cur_col, row_len(cur_row) - 1);
+                    play_sound(s_click); next_input = SDL_GetTicks() + 150;
+                } else if (btn == 30) {
+                    cur_col = (cur_col - 1 + row_len(cur_row)) % row_len(cur_row);
+                    play_sound(s_click); next_input = SDL_GetTicks() + 120;
+                } else if (btn == 31) {
+                    cur_col = (cur_col + 1) % row_len(cur_row);
+                    play_sound(s_click); next_input = SDL_GetTicks() + 120;
+                } else if (btn == 1) {
+                    std::string key = cell_label(cur_row, cur_col);
+                    if (key == "SHIFT") shift = !shift;
+                    else if (key == "SPACE") text += ' ';
+                    else if (key == "BKSP") { if (!text.empty()) text.pop_back(); }
+                    else if (key == "RETURN") { result = true; open = false; }
+                    else text += key;
+                    play_sound(s_click);
+                    next_input = SDL_GetTicks() + 150;
+                } else if (btn == 3 || btn == 6 || btn == 0) { // B/SELECT/X: cancel, same as everywhere else in the launcher
+                    result = false; open = false; play_sound(s_back);
+                }
+            }
+        }
+
+        int win_w = 0, win_h = 0;
+        SDL_RenderGetLogicalSize(renderer, &win_w, &win_h);
+        if (win_w <= 0 || win_h <= 0) SDL_GetRendererOutputSize(renderer, &win_w, &win_h);
+
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        if (bg_tex) { SDL_Rect bgr = {0, 0, win_w, win_h}; SDL_RenderCopy(renderer, bg_tex, NULL, &bgr); }
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_overlay.r, theme_cfg.menu_overlay.g, theme_cfg.menu_overlay.b, theme_cfg.menu_overlay.a);
+        SDL_RenderFillRect(renderer, NULL);
+
+        int bw = std::min(win_w - 40, 620);
+        int bh = 400;
+        int bx = (win_w - bw) / 2, by = (win_h - bh) / 2;
+        SDL_Rect box = {bx, by, bw, bh};
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_box_bg.r, theme_cfg.menu_box_bg.g, theme_cfg.menu_box_bg.b, theme_cfg.menu_box_bg.a);
+        SDL_RenderFillRect(renderer, &box);
+        SDL_SetRenderDrawColor(renderer, theme_cfg.menu_box_border.r, theme_cfg.menu_box_border.g, theme_cfg.menu_box_border.b, theme_cfg.menu_box_border.a);
+        SDL_RenderDrawRect(renderer, &box);
+
+        if (f18) {
+            SDL_Surface* s = ttf_render_text_blended(f18, prompt, theme_cfg.menu_hint);
+            if (s) {
+                SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                if (t) { SDL_Rect r = {bx + 16, by + 12, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                SDL_FreeSurface(s);
+            }
+        }
+
+        std::string shown = mask ? std::string(text.size(), '*') : text;
+        if (shown.empty()) shown = " ";
+        int field_y = by + 40;
+        SDL_Rect field = {bx + 16, field_y, bw - 32, 32};
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 160);
+        SDL_RenderFillRect(renderer, &field);
+        if (f20) {
+            SDL_Surface* s = ttf_render_text_blended(f20, shown, theme_cfg.menu_item_selected);
+            if (s) {
+                SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                if (t) { SDL_Rect r = {field.x + 8, field.y + field.h/2 - s->h/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                SDL_FreeSurface(s);
+            }
+        }
+
+        int grid_top = field_y + 48;
+        int cell_w = (bw - 32) / 10;
+        int cell_h = 32;
+        for (int r = 0; r < 6; r++) {
+            int cols = row_len(r);
+            int row_w = (r <= 4) ? cell_w * 10 : (bw - 32);
+            int row_x = bx + 16 + ((bw - 32) - row_w) / 2;
+            int cw = (r <= 4) ? cell_w : row_w / cols;
+            for (int c = 0; c < cols; c++) {
+                SDL_Rect cell = {row_x + c * cw, grid_top + r * (cell_h + 4), cw - 3, cell_h};
+                bool sel = (r == cur_row && c == cur_col);
+                SDL_Color cc = sel ? theme_cfg.menu_highlight : theme_cfg.menu_box_border;
+                SDL_SetRenderDrawColor(renderer, cc.r, cc.g, cc.b, sel ? cc.a : 120);
+                SDL_RenderFillRect(renderer, &cell);
+                std::string label = cell_label(r, c);
+                SDL_Color lc = sel ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
+                if (f18) {
+                    SDL_Surface* s = ttf_render_text_blended(f18, label, lc);
+                    if (s) {
+                        SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                        if (t) { SDL_Rect r2 = {cell.x + cell.w/2 - s->w/2, cell.y + cell.h/2 - s->h/2, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r2); SDL_DestroyTexture(t); }
+                        SDL_FreeSurface(s);
+                    }
+                }
+            }
+        }
+
+        if (f18) {
+            std::string hint = "[A] Select  [B] Cancel  D-Pad: Move";
+            SDL_Surface* s = ttf_render_text_blended(f18, hint, theme_cfg.menu_hint);
+            if (s) {
+                SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, s);
+                if (t) { SDL_Rect r = {bx + bw/2 - s->w/2, by + bh - s->h - 10, s->w, s->h}; SDL_RenderCopy(renderer, t, NULL, &r); SDL_DestroyTexture(t); }
+                SDL_FreeSurface(s);
+            }
+        }
+
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16);
+    }
+
+    if (result) out_text = text;
+    return result;
+}
+
+// ======================== TAB SYSTEM: RetroAchievements credentials ========================
+
+static const char* RETROARCH_CFG_PATH = "/mnt/sdcard/retroarch/config/retroarch.cfg";
+
+// Reads a "key = \"value\"" line from retroarch.cfg. Returns "" if the key
+// isn't present (doesn't distinguish "missing" from "empty" - not needed
+// here, both mean "nothing to prefill").
+static std::string retroarch_get_cfg_value(const std::string& key) {
+    std::string result;
+#ifndef NATIVE_BASE_PATH
+    std::ifstream in(RETROARCH_CFG_PATH);
+    std::string line;
+    std::string prefix = key + " = \"";
+    while (std::getline(in, line)) {
+        if (line.rfind(prefix, 0) == 0) {
+            size_t start = prefix.size();
+            size_t end = line.find('"', start);
+            if (end != std::string::npos) result = line.substr(start, end - start);
+            break;
+        }
+    }
+#endif
+    return result;
+}
+
+// Updates (or appends, if somehow missing) a single "key = \"value\"" line
+// in retroarch.cfg, leaving every other line untouched - same in-place
+// update approach as wifi_save_credentials() for /oem/wpa_supplicant.conf,
+// just simpler here since retroarch.cfg is flat key=value, not nested
+// network={} blocks.
+static void retroarch_set_cfg_value(const std::string& key, const std::string& value) {
+#ifndef NATIVE_BASE_PATH
+    std::string prefix = key + " = ";
+    std::vector<std::string> lines;
+    bool found = false;
+    {
+        std::ifstream in(RETROARCH_CFG_PATH);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind(prefix, 0) == 0) {
+                lines.push_back(prefix + "\"" + value + "\"");
+                found = true;
+            } else {
+                lines.push_back(line);
+            }
+        }
+    }
+    if (!found) lines.push_back(prefix + "\"" + value + "\"");
+
+    std::ofstream out(RETROARCH_CFG_PATH);
+    if (out.is_open()) for (size_t i = 0; i < lines.size(); i++) out << lines[i] << "\n";
+#endif
+}
+
+// SYSTEM > RetroAchievements: username (prefilled with whatever's already
+// saved) then password, both via the same virtual keyboard as WiFi.
+// Backing out of either step (B/SELECT/X) leaves retroarch.cfg untouched -
+// nothing is written until both fields are confirmed.
+void run_retroachievements_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
+    std::string username = retroarch_get_cfg_value("cheevos_username");
+    bool got_user = show_virtual_keyboard(renderer, font_path, bg_tex,
+        "RetroAchievements Username", username, false);
+    if (!got_user) return;
+
+    std::string password; // never prefilled/echoed back, typed fresh every time
+    // mask=false: same convention as the WiFi password field, left visible.
+    bool got_pass = show_virtual_keyboard(renderer, font_path, bg_tex,
+        "RetroAchievements Password", password, false);
+    if (!got_pass) return;
+
+    retroarch_set_cfg_value("cheevos_username", username);
+    retroarch_set_cfg_value("cheevos_password", password);
+
+    show_message_dialog(renderer, font_path, bg_tex,
+        {"RetroAchievements credentials saved.", "Applied next time RetroArch loads."}, false, "OK");
+}
+
+// SYSTEM > WiFi: flips the radio on/off using whatever's already saved in
+// /oem/wpa_supplicant.conf. If there's nothing saved yet, turning it on has
+// nothing to connect to - tell the user to use Network instead rather than
+// silently doing nothing. The chosen state is also saved to
+// launcher_options.txt (wifi_radio_on), and re-applied right after
+// load_options_settings() at startup, since the GSG's own boot script
+// always turns the radio back on regardless of what was chosen here.
+void run_wifi_toggle_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
+    if (sys_wifi_is_on()) {
+        sys_wifi_stop();
+        wifi_radio_on = false;
+        save_options_settings();
+        return;
+    }
+    if (sys_wifi_start()) {
+        wifi_radio_on = true;
+        save_options_settings();
+    } else {
+        show_message_dialog(renderer, font_path, bg_tex,
+            {"No saved WiFi network.", "Use Network to scan and connect."}, false, "OK");
+    }
+}
+
+// Replaces (or appends, if absent) a "key=value" line inside a network={}
+// block already collected in `block` (excludes the opening/closing brace
+// lines, which callers push separately).
+static void wifi_set_block_field(std::vector<std::string>& block, const std::string& key, const std::string& value) {
+    std::string prefix = key + "=";
+    for (size_t i = 0; i < block.size(); i++) {
+        size_t p = block[i].find_first_not_of(" \t");
+        if (p != std::string::npos && block[i].compare(p, prefix.size(), prefix) == 0) {
+            block[i] = "\t" + prefix + value;
+            return;
+        }
+    }
+    block.push_back("\t" + prefix + value);
+}
+
+// Runs `edit` against every network={} block in /oem/wpa_supplicant.conf,
+// passing whether that block matches `ssid`, then writes the result back.
+// Shared by wifi_set_exclusive_priority() and wifi_reenable_all_networks().
+template <typename Fn>
+static void wifi_rewrite_blocks(const std::string& ssid, Fn edit) {
+#ifndef NATIVE_BASE_PATH
+    std::string needle = "ssid=\"" + ssid + "\"";
+    std::vector<std::string> kept;
+    std::ifstream in("/oem/wpa_supplicant.conf");
+    std::string line;
+    std::vector<std::string> block;
+    bool in_block = false;
+    bool block_matches = false;
+    while (std::getline(in, line)) {
+        if (!in_block) {
+            if (line.find("network={") != std::string::npos) {
+                in_block = true;
+                block.clear();
+                block_matches = false;
+            } else {
+                kept.push_back(line);
+            }
+        } else {
+            if (line.find(needle) != std::string::npos) block_matches = true;
+            bool is_close = (line.find('}') != std::string::npos);
+            if (is_close) {
+                edit(block, block_matches);
+                kept.push_back("network={");
+                for (size_t i = 0; i < block.size(); i++) kept.push_back(block[i]);
+                kept.push_back(line);
+                in_block = false;
+            } else {
+                block.push_back(line);
+            }
+        }
+    }
+    if (in_block) { kept.push_back("network={"); for (size_t i = 0; i < block.size(); i++) kept.push_back(block[i]); }
+
+    std::ofstream f("/oem/wpa_supplicant.conf");
+    if (f.is_open()) for (size_t i = 0; i < kept.size(); i++) f << kept[i] << "\n";
+#endif
+}
+
+// Gives `ssid` priority=100 and disabled=0, and *disables* every other
+// network outright (disabled=1) instead of just deprioritizing it. Priority
+// alone isn't enough on this device: this wpa_supplicant build doesn't
+// reliably prefer the higher-priority network when more than one known,
+// enabled network is visible at once (e.g. a phone hotspot that's also
+// saved) - it can still associate with the other one, wrongly presented as
+// "connected to ssid" failing or, worse, silently connecting to the wrong
+// network. Disabling the rest removes them as candidates entirely, so this
+// attempt can only possibly land on `ssid`. Call wifi_reenable_all_networks()
+// afterward once connected, to lift the lock for future reboots/auto-roam.
+static void wifi_set_exclusive_priority(const std::string& ssid) {
+    wifi_rewrite_blocks(ssid, [](std::vector<std::string>& block, bool matches) {
+        wifi_set_block_field(block, "priority", matches ? "100" : "0");
+        wifi_set_block_field(block, "disabled", matches ? "0" : "1");
+    });
+}
+
+// Clears disabled=1 from every network (sets disabled=0), leaving priority
+// untouched - so the just-connected network stays preferred on future
+// reconnects, but every other known network becomes a candidate again
+// instead of being locked out indefinitely by the exclusive-connect above.
+static void wifi_reenable_all_networks() {
+    wifi_rewrite_blocks("", [](std::vector<std::string>& block, bool) {
+        wifi_set_block_field(block, "disabled", "0");
+    });
+}
+
+// Restarts the radio and waits (up to 5s) for it to associate specifically
+// to `ssid` - wifi_is_associated() alone only means "wlan0 is associated to
+// *some* AP", which with other known networks still in the config isn't
+// enough to tell a successful connection to `ssid` apart from the radio
+// simply falling back to one of those others.
+static bool wifi_try_connect(const std::string& ssid) {
+    sys_wifi_stop();
+    if (!sys_wifi_start()) return false;
+    for (int i = 0; i < 10; i++) {
+        SDL_Delay(500);
+        if (wifi_is_associated() && sys_wifi_current_ssid() == ssid) return true;
+    }
+    return false;
+}
+
+// SYSTEM > Network: scan -> pick an SSID -> (re)connect. If the network is
+// already known, the saved password is tried first and the virtual
+// keyboard only comes up if that fails - no need to retype a password
+// that's still correct. Each step can be backed out of without changing
+// anything already saved.
+void run_wifi_network_flow(SDL_Renderer* renderer, const std::string& font_path, SDL_Texture* bg_tex) {
+    if (!sys_wifi_is_on()) {
+        show_message_dialog(renderer, font_path, bg_tex,
+            {"WiFi is off.", "Turn it on first to scan for networks."}, false, "OK");
+        return;
+    }
+
+    show_wait_screen(renderer, font_path, bg_tex, "Scanning for networks...");
+    std::vector<std::string> networks = wifi_scan_networks();
+    if (networks.empty()) {
+        show_message_dialog(renderer, font_path, bg_tex, {"No networks found."}, false, "OK");
+        return;
+    }
+
+    int picked = show_network_list(renderer, font_path, bg_tex, networks);
+    if (picked < 0) return;
+    std::string ssid = networks[picked];
+    bool was_known = wifi_network_known(ssid);
+
+    // Single snapshot, taken before any mutation below (priority bump
+    // and/or a saved password) - whatever happens, a failed attempt rolls
+    // back to exactly this.
+    wifi_backup_conf();
+
+    bool connected = false;
+    if (was_known) {
+        wifi_set_exclusive_priority(ssid);
+        show_wait_screen(renderer, font_path, bg_tex, "Connecting...");
+        connected = wifi_try_connect(ssid);
+    }
+
+    if (!connected) {
+        std::string password;
+        // mask=false: the GSG's own system VKB doesn't mask the password
+        // field either, so this matches that behavior intentionally.
+        bool got_password = show_virtual_keyboard(renderer, font_path, bg_tex,
+            was_known ? ("Saved password for " + ssid + " didn't work. Enter new password")
+                      : ("Password for " + ssid),
+            password, false);
+        if (!got_password) {
+            // Undo any priority bump from the known-network attempt above
+            // so backing out here leaves nothing changed.
+            wifi_restore_conf();
+            sys_wifi_stop();
+            sys_wifi_start();
+            return;
+        }
+
+        wifi_save_credentials(ssid, password);
+        wifi_set_exclusive_priority(ssid);
+        show_wait_screen(renderer, font_path, bg_tex, "Connecting...");
+        connected = wifi_try_connect(ssid);
+    }
+
+    if (connected) {
+        // Lift the exclusive lock now that we know we're on `ssid` - other
+        // known networks become candidates again for future reboots/
+        // auto-roam, while `ssid` keeps priority=100 from above so it stays
+        // preferred over them from now on.
+        wifi_reenable_all_networks();
+        show_message_dialog(renderer, font_path, bg_tex, {"Connected to " + ssid + "!"}, false, "OK");
+    } else {
+        // Wrong password (or unreachable network): undo the change instead
+        // of leaving WiFi disconnected - restore whatever was working
+        // before this attempt and bring the radio back up with it.
+        wifi_restore_conf();
+        sys_wifi_stop();
+        sys_wifi_start();
+        show_message_dialog(renderer, font_path, bg_tex,
+            {"Could not connect.", "Check the password and try again.",
+             "Previous WiFi settings restored."}, false, "OK");
+    }
+}
 
 #ifndef CROSS_PLATFORM
 // Thread che fa lampeggiare il LED di alimentazione (ON/OFF ogni 300ms)
@@ -5464,7 +7848,17 @@ void show_collection_picker(SDL_Renderer* renderer, const std::string& font_path
 // Background worker: pre-populates game_count_cache (phase 1) and
 // g_surf_cache for carousel images (phase 2). Exits early if g_preload_stop is set.
 // system_configs is read-only after startup → safe to access without mutex.
+// Phase 1 still covers every system (just an int per system - negligible
+// RAM, and handy to have ready before the user ever visits one). Phase 2
+// only covers `window_names` - the few systems around the current
+// selection - rather than every configured system's art at once: that used
+// to dump every system's full-screen background + logo into RAM
+// simultaneously regardless of how many were ever actually viewed, scaling
+// total RAM use with system count and causing OOM crashes on devices with
+// many systems (reported directly). trim_surface_cache_to_window() keeps
+// that window up to date as the user scrolls past this initial load.
 static void carousel_preload_worker(std::vector<std::string> sys_names,
+                                    std::vector<std::string> window_names,
                                     std::string roms_base_copy,
                                     std::string theme_path_copy) {
     // Phase 1: game counts (most impactful — recursive readdir can be slow for large collections)
@@ -5484,7 +7878,7 @@ static void carousel_preload_worker(std::vector<std::string> sys_names,
     }
     // Phase 2: carousel images as SDL_Surface (IMG_Load is thread-safe).
     // SDL_CreateTextureFromSurface is called later on the main thread via load_texture_cached().
-    for (const auto& name : sys_names) {
+    for (const auto& name : window_names) {
         if (g_preload_stop.load(std::memory_order_relaxed)) return;
         preload_get_surface(theme_path_copy + "bg/" + name + ".png");
         preload_get_surface(theme_path_copy + "bg/" + name + ".jpg");
@@ -5507,15 +7901,23 @@ static std::vector<std::string> preload_sys_names(const std::vector<MenuItem>& i
 }
 
 // Start (or restart) the preload thread. Stops any running thread first.
-static void preload_start(const std::vector<MenuItem>& items,
+static void preload_start(const std::vector<MenuItem>& items, int selected,
                           const std::string& roms_base, const std::string& theme_path) {
     preload_stop_join();
     g_preload_stop.store(false);
     g_preload_th = std::thread(carousel_preload_worker,
-                               preload_sys_names(items), roms_base, theme_path);
+                               preload_sys_names(items), carousel_window_names(items, selected),
+                               roms_base, theme_path);
 }
 
 int main(int, char* argv[]) {
+    // Seed rand() unconditionally and as early as possible - without this,
+    // anything using rand() before music shuffle happens to run first (e.g.
+    // the screensaver's shuffle-bag pick, next_screensaver_index()) draws
+    // from the C library's default unseeded state, which is the same fixed
+    // sequence on every single launch - the screensaver then "randomly"
+    // picks the exact same order of screenshots/videos every time.
+    srand((unsigned)time(nullptr));
 #ifdef NATIVE_BASE_PATH
     base_p = get_native_base_path(argv[0]);
     img_p  = base_p + "images/";
@@ -5594,6 +7996,16 @@ int main(int, char* argv[]) {
     for (int ji = 0; ji < SDL_NumJoysticks(); ji++) SDL_JoystickOpen(ji);
 #ifdef NATIVE_BASE_PATH
     SDL_Window* window = SDL_CreateWindow("Launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1024, 600, SDL_WINDOW_RESIZABLE);
+    // Desktop taskbar icon for the native theme-preview build only - the GSG
+    // itself boots straight to fullscreen with no window chrome/taskbar, so
+    // this would be meaningless there.
+    {
+        SDL_Surface* icon_surf = IMG_Load((base_p + "launcher_icon.png").c_str());
+        if (icon_surf) {
+            SDL_SetWindowIcon(window, icon_surf);
+            SDL_FreeSurface(icon_surf);
+        }
+    }
 #else
     SDL_Window* window = SDL_CreateWindow("Launcher", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP);
 #endif
@@ -5610,6 +8022,17 @@ int main(int, char* argv[]) {
     load_hdmi_systems();
 
     load_options_settings();      // Load all settings: theme, display, options
+    portrait_apply(renderer);     // vertical mode if it was the last orientation used and the theme has a _V version
+    if (theme_has_v(current_theme) && !hdmi_connected) launcher_leds_profile(); // key 8 LED (the boot script lights the others)
+    // The boot script always turns the WiFi radio on by itself, with no idea
+    // what the user last chose in SYSTEM > WiFi - re-apply that choice now,
+    // AND keep re-checking for a while in the main loop below: S66's own
+    // WiFi-up script runs after this launcher starts, so one stop() here
+    // alone routinely loses that race on real hardware.
+    if (!wifi_radio_on) {
+        sys_wifi_stop();
+        wifi_off_enforce_until = SDL_GetTicks() + 20000;
+    }
     img_p = theme_p() + "images/"; // Update image path to active theme
     theme_cfg = load_theme_config(theme_p() + "theme.cfg"); // Load theme layout/color config
     load_systems_desc();          // Load system descriptions from systems_desc.xml
@@ -5619,7 +8042,14 @@ int main(int, char* argv[]) {
     load_and_convert_sound((theme_p() + "sounds/back.wav").c_str(), s_back);
     load_and_convert_sound((theme_p() + "sounds/fav.wav").c_str(), s_fav);
 
-    int screen_w, screen_h; SDL_GetRendererOutputSize(renderer, &screen_w, &screen_h);
+    int screen_w, screen_h;
+    { // real screen size: with the vertical-mode canvas set as render target it would report the canvas size instead
+        SDL_Texture* prev_target = SDL_GetRenderTarget(renderer);
+        SDL_SetRenderTarget(renderer, nullptr);
+        SDL_GetRendererOutputSize(renderer, &screen_w, &screen_h);
+        SDL_SetRenderTarget(renderer, prev_target);
+    }
+    const int screen_w0 = screen_w, screen_h0 = screen_h; // real output size: in vertical mode the drawing area is g_sw x g_sh instead
 
     font_tex        = load_theme_image(renderer, "font_map.png");
     tex_star_filled = load_theme_image(renderer, "star_filled.png");
@@ -5709,6 +8139,7 @@ int main(int, char* argv[]) {
     wifi_icons.push_back(load_theme_image(renderer, "Wifi_logo3.png"));
 
     // --- Reload all theme images after a theme change ---
+    bool reload_keep_music = false; // vertical/horizontal switch: same theme, so the music keeps playing
     auto reload_theme_images = [&]() {
         auto rel = [](SDL_Texture*& t) { if (t) { SDL_DestroyTexture(t); t = nullptr; } };
         rel(icons_tex);       icons_tex       = load_theme_image(renderer, "icons.png");
@@ -5753,9 +8184,19 @@ int main(int, char* argv[]) {
                 std::cerr << "Warning: TTF font reload failed for new theme. Keeping previous fonts.\n";
             }
         }
+        if (reload_keep_music) return;
         // Rescan music for new theme and restart if enabled
         music_tracks = scan_music_tracks(current_theme);
-        music_track_index = resolve_music_track_index(music_tracks, load_music_track_for_theme(current_theme));
+        music_shuffle_bag.clear(); // track list changed - old shuffle indices no longer apply
+        // With shuffle on, the FIRST track picked for this theme should come
+        // from the shuffle bag too, not from resolve_music_track_index's
+        // "resume the last-played track, else alphabetical track 0" logic -
+        // otherwise every theme switch (and every cold boot, see the other
+        // call site below) deterministically starts on the same track
+        // before shuffle ever gets a say, which is what "music shuffle: on"
+        // is supposed to prevent in the first place.
+        music_track_index = music_shuffle ? next_shuffle_track_index()
+                                           : resolve_music_track_index(music_tracks, load_music_track_for_theme(current_theme));
         if (music_enabled && !music_tracks.empty())
             start_music(music_tracks[music_track_index]);
         else
@@ -5836,6 +8277,7 @@ int main(int, char* argv[]) {
 #endif
     gamelist_roms_base = roms_base;
     std::string current_rel = "", current_sys = "";
+    if (screensaver_pool_wanted()) build_screensaver_pool_async();
 
     // --- SUPERFOLDER: carousel stack and current node ---
     struct CarouselState { std::vector<MenuItem> items; int selected; const SuperFolderNode* sf_node; };
@@ -5922,6 +8364,14 @@ int main(int, char* argv[]) {
     int selected = 0, scroll = 0, last_main_sel = 0, g_count = 0;
     bool in_games = false, in_favorites = false, in_lastplayed = false, in_collection = false, running = true;
     std::string current_collection_name;
+    // Key of the list being shown, for the "names shown" setting (see names_per_view)
+    auto names_key_now = [&]() -> std::string {
+        if (in_favorites)  return "FAVORITES";
+        if (in_lastplayed) return "LAST PLAYED";
+        if (in_collection) return "COLLECTION:" + current_collection_name;
+        return current_sys;
+    };
+    auto names_mode_now = [&]() -> int { return names_eff_mode(names_key_now()); };
     std::vector<int> subfolder_nav_stack; // memorizza gli indici dei folder aperti per ripristinarli al B
 #ifdef NATIVE_BASE_PATH
     bool show_kb_help = false;
@@ -5943,8 +8393,93 @@ int main(int, char* argv[]) {
 
     SDL_Texture *bg_cur = nullptr, *dev_cur = nullptr, *dev_prev = nullptr, *dev_next = nullptr, *box_art = nullptr, *screenshot_tex = nullptr, *marquee_tex = nullptr, *ctrl_cur = nullptr;
     bool last_carousel_vertical = theme_cfg.carousel_vertical;
-    float slide_pos = theme_cfg.carousel_vertical ? 600.0f : 1024.0f; int slide_dir = 1; std::string last_bg = "";
+    float slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw; int slide_dir = 1; std::string last_bg = "";
     float carousel_idle_time = 0.0f; // tempo a riposo per l'effetto floating
+
+    // --- SCREENSAVER ---
+    // Il timer di inattività avanza solo qui, nel loop principale: i sottomenu
+    // (impostazioni, ricerca, theme selector) hanno ciascuno un proprio loop
+    // bloccante separato, quindi lo screensaver semplicemente non può scattare
+    // mentre sono aperti (il loop principale è fermo finché non ritornano) -
+    // comportamento scelto deliberatamente, vedi project memory.
+    bool  screensaver_active = false;
+    float screensaver_idle_timer = 0.0f;
+    float screensaver_video_timer = 0.0f;
+    int   screensaver_cur_idx = -1;
+    SDL_Texture* screensaver_img_tex = nullptr; // screenshot-slideshow fallback when no videos are found
+    std::string screensaver_display_name; // "System - Game Name", shown when screensaver_show_info is on
+
+    // Shows one screensaver entry (video or, as a fallback when no videos
+    // exist anywhere, a screenshot) - branches on ScreensaverEntry::is_video
+    // so the rest of the screensaver logic doesn't need to care which mode
+    // is active.
+    auto screensaver_show_entry = [&](int idx) {
+        if (screensaver_img_tex) { SDL_DestroyTexture(screensaver_img_tex); screensaver_img_tex = nullptr; }
+        ScreensaverEntry e = screensaver_entry_at(idx);
+        if (e.is_video) {
+            start_video_preview(e.media_path, !screensaver_video_sound);
+        } else {
+            stop_video_preview();
+            screensaver_img_tex = load_texture(renderer, e.media_path);
+        }
+        std::string disp = e.rom_filename;
+        { size_t d = disp.find_last_of('.'); if (d != std::string::npos) disp = disp.substr(0, d); }
+        const GameInfo* gi = find_game_info_for_system(e.system, disp);
+        if (gi && !gi->name.empty()) disp = gi->name;
+        screensaver_display_name = e.system + " - " + disp;
+    };
+    auto screensaver_clear_entry = [&]() {
+        stop_video_preview();
+        if (video_texture) { SDL_DestroyTexture(video_texture); video_texture = nullptr; }
+        if (screensaver_img_tex) { SDL_DestroyTexture(screensaver_img_tex); screensaver_img_tex = nullptr; }
+        screensaver_exit_static(); // no-op if brightness wasn't dimmed
+        screensaver_leds_restore();
+    };
+    // Resume the carousel music stop_music() paused for the screensaver
+    // (same restart-from-the-top behavior already used elsewhere in this
+    // file when returning from a game) - only on the carousel, never inside
+    // a game list, matching the existing music convention. Kept separate
+    // from screensaver_clear_entry() so the "A launches a game" dismiss
+    // path can skip it instead of resuming music for a split second right
+    // before stopping it again for the launch.
+    auto screensaver_resume_music = [&]() {
+        if (!in_games && music_enabled && !music_tracks.empty()) start_music(music_tracks[music_track_index]);
+    };
+    // Starts the screensaver right now (idle timeout, or the HOME button when home_mode == 4).
+    // Returns false when it cannot start (already active, or Video/Screenshot mode with no media found yet).
+    auto screensaver_start = [&]() -> bool {
+        if (screensaver_active) return false;
+        if (screensaver_media_mode < 2 && !screensaver_pool_has_media()) return false;
+        // Pause the carousel music for every mode - it would
+        // otherwise overlap the video's own soundtrack (Video mode)
+        // or just keep draining battery pointlessly while idle
+        // (Static mode, whose whole point is to save power).
+        stop_music();
+        if (screensaver_media_mode >= 2) {
+            // Static / Blank: no media to pick, just a dark clock screen -
+            // dim the backlight for the actual battery saving.
+            // Reset screensaver_cur_idx so a stale index left over
+            // from a previous Video/Screenshot activation can't be
+            // mistaken for "A launches this game" below.
+            screensaver_cur_idx = -1;
+            // A gamelist preview video may already be playing (with
+            // its own queued audio): Static never calls
+            // screensaver_show_entry(), so stop it here or its sound
+            // would keep playing right under the dark screen.
+            stop_video_preview();
+            screensaver_active = true;
+            if (screensaver_media_mode == 3) screensaver_enter_blank(); else screensaver_enter_static();
+        } else {
+            screensaver_cur_idx = next_screensaver_index();
+            if (screensaver_cur_idx >= 0) {
+                screensaver_active = true;
+                screensaver_video_timer = 0.0f;
+                screensaver_show_entry(screensaver_cur_idx);
+            }
+        }
+        if (screensaver_active) screensaver_leds_dim();
+        return screensaver_active;
+    };
     SDL_Color white = theme_cfg.color_text;
     Uint32 selection_timer = 0, input_delay = 0;
     // One-shot joystick reinit 2s dopo il boot: al boot il device può essere aperto
@@ -5964,7 +8499,7 @@ int main(int, char* argv[]) {
     float bounce_scale = 1.0f;          // scale multiplier for bounce animation
     float bounce_timer = -1.0f;         // -1 = inactive
     bool  bounce_enter_pending = false; // deferred system entry after bounce
-    float marquee_pos = -40.0f; float desc_marquee_pos = -2.0f; float carousel_desc_marquee_pos = -2.0f; Uint32 last_tick = SDL_GetTicks();
+    float marquee_pos = -40.0f; float desc_marquee_pos = -2.0f; float name_marquee_pos = -40.0f; float carousel_desc_marquee_pos = -2.0f; Uint32 last_tick = SDL_GetTicks();
     // Hold tracking for fast scroll (left/right in carousel, up/down in game list)
     bool left_held = false, right_held = false;
     bool up_held = false, down_held = false;
@@ -5989,25 +8524,56 @@ int main(int, char* argv[]) {
     }
 
     // Start carousel preloader (game counts + carousel images)
-    preload_start(items, roms_base, theme_p());
+    preload_start(items, selected, roms_base, theme_p());
 
     // Start background music (carousel)
     music_tracks = scan_music_tracks(current_theme);
-    music_track_index = resolve_music_track_index(music_tracks, load_music_track_for_theme(current_theme));
+    music_shuffle_bag.clear();
+    // See the matching comment at the theme-switch call site: with shuffle
+    // on, the boot track must come from the shuffle bag too, or startup
+    // always plays the same (resumed-or-alphabetical-first) track before
+    // shuffle kicks in on the next auto-advance.
+    music_track_index = music_shuffle ? next_shuffle_track_index()
+                                       : resolve_music_track_index(music_tracks, load_music_track_for_theme(current_theme));
     if (music_enabled && !music_tracks.empty())
         start_music(music_tracks[music_track_index]);
 
     bool startup_vol_pending = (startup_volume >= 0);
 
-    // Check for GSG software updates at startup. Silent when there's no update
-    // available or the check itself fails (e.g. no WiFi yet) — boot must never
-    // be interrupted by a connectivity error the user didn't ask about.
-    run_update_flow(renderer, font_path, bg_cur, true);
+#ifndef NATIVE_BASE_PATH
+    // Check for GSG software updates in the background, starting now - the
+    // carousel below appears immediately regardless of WiFi state, instead
+    // of blocking boot for up to ~26s (worst case: no WiFi at all, where
+    // the old blocking wait+retries could never succeed anyway). See
+    // update_check_worker()/g_update_check_ready above: the result is
+    // picked up and, only if an update was actually found, shown via the
+    // same confirm dialog TOOLS > Check for Updates uses, once the thread
+    // finishes - the user is already in the carousel by then.
+    // auto_check_updates (OPTIONS) only gates this automatic boot-time
+    // check - TOOLS > Check for Updates always stays available either way.
+    if (auto_check_updates)
+        g_update_check_th = std::thread(update_check_worker);
+#endif
 
     while (running) {
         Uint32 tick = SDL_GetTicks();
         float dt = (tick - last_tick) / 1000.0f;
         last_tick = tick;
+
+        // Ri-verifica periodica "WiFi off" per i primi ~20s di vita del
+        // launcher (vedi wifi_off_enforce_until sopra): se il radio risulta
+        // di nuovo acceso (S66 l'ha appena riavviato), lo rispegne. Si
+        // interrompe subito se l'utente stesso lo riaccende dal tab SYSTEM
+        // nel frattempo (wifi_radio_on torna true), per non combattere una
+        // sua scelta esplicita.
+        if (wifi_off_enforce_until != 0) {
+            if (wifi_radio_on || tick >= wifi_off_enforce_until) {
+                wifi_off_enforce_until = 0;
+            } else if (tick >= wifi_off_next_check) {
+                wifi_off_next_check = tick + 1000;
+                if (sys_wifi_is_on()) sys_wifi_stop();
+            }
+        }
 
         // Applica startup_volume al PRIMO frame: a questo punto tutta l'inizializzazione
         // SDL/ALSA è completata, nessun restore ALSA può sovrascrivere il nostro comando.
@@ -6023,6 +8589,19 @@ int main(int, char* argv[]) {
             if (vol_level < 0)  vol_level = 0;
         }
 #endif
+
+        // Boot-time update check running in the background (see
+        // update_check_worker()) has finished - pick up the result once,
+        // and only pop the confirm dialog if an update was actually found,
+        // so a clean/no-WiFi check stays completely silent as before.
+        if (g_update_check_ready.load()) {
+            g_update_check_ready.store(false);
+            if (g_update_check_th.joinable()) g_update_check_th.join();
+            UpdateCheckResult chk;
+            { std::lock_guard<std::mutex> lk(g_update_check_mutex); chk = g_update_check_result; }
+            if (chk.kind == UpdateKind::FULL || chk.kind == UpdateKind::PATCH)
+                run_update_flow_for_result(renderer, font_path, bg_cur, true, chk);
+        }
 
         // Naviga tra sistemi E collection dentro un SuperFolder (dir: +1=avanti, -1=indietro).
         // Deve stare nel loop per catturare 'tick' e le altre variabili locali.
@@ -6053,7 +8632,7 @@ int main(int, char* argv[]) {
                 current_rel = "/" + current_sys;
                 items = scan_directory(roms_base + current_rel, false, current_sys);
                 load_gamelist(roms_base + "/" + current_sys);
-                sf_reset(); gamelist_base_items = items;
+                sf_reset_system(current_sys); gamelist_base_items = items;
                 apply_sort_filter(items, current_gamelist, current_sys, current_rel);
                 last_main_sel = nav_idx;
             } else {
@@ -6075,7 +8654,8 @@ int main(int, char* argv[]) {
 
         // Auto-advance: quando una traccia finisce, avvia la successiva
         if (music_autoadvance && music_track_ended.exchange(false) && music_enabled && !music_tracks.empty()) {
-            music_track_index = (music_track_index + 1) % (int)music_tracks.size();
+            music_track_index = music_shuffle ? next_shuffle_track_index()
+                                               : (music_track_index + 1) % (int)music_tracks.size();
             const std::string& p = music_tracks[music_track_index];
             size_t sl = p.find_last_of('/');
             music_track_name_overlay = (sl != std::string::npos) ? p.substr(sl + 1) : p;
@@ -6113,7 +8693,9 @@ int main(int, char* argv[]) {
                 }
                 size_t dot = dn.find_last_of(".");
                 if (dot != std::string::npos) dn = dn.substr(0, dot);
-                if (show_gamelist_names) {
+                std::string rom_name_sel = dn;
+                const int nm_sel = names_mode_now();
+                if (nm_sel != 1) {
                     const GameInfo* gi_m = nullptr;
                     if (!items[selected].game_id.empty()) {
                         std::string col_sys, col_fn;
@@ -6122,19 +8704,20 @@ int main(int, char* argv[]) {
                         gi_m = find_game_info_for_system(col_sys, col_fn);
                     } else
                         gi_m = find_game_info(dn);
-                    if (gi_m && !gi_m->name.empty()) dn = gi_m->name;
+                    if (gi_m && !gi_m->name.empty())
+                        dn = (nm_sel == 3 && gi_m->name != rom_name_sel) ? (gi_m->name + " (" + rom_name_sel + ")") : gi_m->name;
                 }
             }
-            if ((in_favorites || in_lastplayed) && !items[selected].game_id.empty()) {
+            if (((in_favorites && show_favorites_system_name) || in_lastplayed) && !items[selected].game_id.empty()) {
                 std::string sys, fn_;
                 split_game_id(items[selected].game_id, sys, fn_);
-                for (auto& c : sys) c = toupper(c);
-                dn = "[" + sys + "] " + dn;
+                dn = "[" + get_system_fullname(sys) + "] " + dn;  // same text the list renderer draws
             }
             // Se cambia selezione o nome, resetta marquee
             if (selected != last_selected || dn != last_dn) {
                 marquee_pos = -40.0f;
                 desc_marquee_pos = -2.0f;
+                name_marquee_pos = -40.0f;
                 last_selected = selected;
                 last_dn = dn;
             }
@@ -6277,8 +8860,17 @@ int main(int, char* argv[]) {
         // --- CARICAMENTO BOXART IMMEDIATO (solo modalità 3dbox) ---
         // Carica box_art e marquee subito al cambio selezione, senza aspettare il delay video.
         // Usa selection_timer come chiave: si attiva una sola volta per ogni nuova selezione.
+        // Durante il fast scroll (bottone tenuto premuto oltre 2s) va soppresso: altrimenti
+        // ricaricherebbe boxart+marquee da disco ad ogni singolo passo (ogni fast_scroll_interval
+        // ms), che è il vero costo che rallenta lo scorrimento. Si carica una sola volta, per
+        // l'elemento finale, non appena il fast scroll si ferma.
+        bool fast_scrolling_now =
+            (up_held    && (tick - up_hold_start    > 2000)) ||
+            (down_held  && (tick - down_hold_start  > 2000)) ||
+            (theme_cfg.gamelist_3dbox_enabled && left_held  && (tick - left_hold_start  > 2000)) ||
+            (theme_cfg.gamelist_3dbox_enabled && right_held && (tick - right_hold_start > 2000));
         if (in_games && theme_cfg.gamelist_3dbox_enabled && needs_art_update
-                && boxart_loaded_at_timer != selection_timer) {
+                && boxart_loaded_at_timer != selection_timer && !fast_scrolling_now) {
             needs_boxart_immediate = true;
         }
         if (in_games && theme_cfg.gamelist_3dbox_enabled && needs_boxart_immediate) {
@@ -6383,6 +8975,11 @@ int main(int, char* argv[]) {
                     }
                 }
             }
+            // A folder is shown with its own picture (folder.png / folder.jpg inside it), as if it were a screenshot.
+            if (!items.empty() && items[selected].is_dir && !in_favorites && !in_lastplayed && !in_collection) {
+                std::string fimg = find_folder_image(roms_base + current_rel + "/" + items[selected].name);
+                if (!fimg.empty()) screenshot_tex = load_texture(renderer, fimg);
+            }
             // --- 3dbox cache update ---
             if (theme_cfg.gamelist_3dbox_enabled && !items.empty()) {
                 int vis   = theme_cfg.gamelist_3dbox_visible_sides;
@@ -6469,10 +9066,10 @@ int main(int, char* argv[]) {
         // Detect vertical/horizontal mode change and reset slide_pos
         if (theme_cfg.carousel_vertical != last_carousel_vertical) {
             last_carousel_vertical = theme_cfg.carousel_vertical;
-            slide_pos = theme_cfg.carousel_vertical ? 600.0f : 1024.0f;
+            slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
         }
         {
-            float slide_max = theme_cfg.carousel_vertical ? 600.0f : 1024.0f;
+            float slide_max = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
             if (slide_pos < slide_max) {
                 if (theme_cfg.carousel_ease_out) {
                     slide_pos += (slide_max - slide_pos) * theme_cfg.carousel_ease_out_factor * dt;
@@ -6484,6 +9081,30 @@ int main(int, char* argv[]) {
                 carousel_idle_time = 0.0f;
             } else {
                 if (!in_games) carousel_idle_time += dt;
+            }
+        }
+
+        // --- SCREENSAVER ---
+        // Timer di inattività indipendente dall'animazione del carosello:
+        // avanza ogni frame del loop principale (carosello o gamelist), si
+        // azzera solo su un vero input utente (vedi SDL_JOYBUTTONDOWN sotto).
+        bool screensaver_ready = screensaver_enabled && screensaver_wait_sec > 0 && !screensaver_active &&
+                                  (screensaver_media_mode >= 2 || screensaver_pool_has_media());
+        if (screensaver_ready) {
+            screensaver_idle_timer += dt;
+            if (screensaver_idle_timer >= (float)screensaver_wait_sec) {
+                screensaver_start();
+            }
+        } else if (!screensaver_active) {
+            screensaver_idle_timer = 0.0f;
+        }
+        if (screensaver_active && screensaver_media_mode < 2) {
+            screensaver_video_timer += dt;
+            if (screensaver_video_timer >= (float)screensaver_video_duration_sec) {
+                screensaver_video_timer = 0.0f;
+                screensaver_cur_idx = next_screensaver_index();
+                if (screensaver_cur_idx >= 0) screensaver_show_entry(screensaver_cur_idx);
+                else { screensaver_clear_entry(); screensaver_resume_music(); screensaver_active = false; } // pool svuotato (refresh system list?) durante la riproduzione
             }
         }
 
@@ -6515,7 +9136,7 @@ int main(int, char* argv[]) {
                           for (const auto& f : favorites_list)
                               if (!f.system.empty() && !seen.count(f.system))
                                   { seen.insert(f.system); get_system_gamelist(f.system); } }
-                        sf_reset(); gamelist_base_items = items;
+                        sf_reset_favorites(); gamelist_base_items = items;
                         build_sf_aux_for_favs();
                         apply_sort_filter(items, sf_aux_gl, "", "");
                     } else if (in_lastplayed) {
@@ -6541,9 +9162,10 @@ int main(int, char* argv[]) {
                         apply_sort_filter(items, sf_aux_gl, "", "");
                     } else {
                         current_rel = "/" + current_sys;
+                        invalidate_game_count(current_sys);
                         items = scan_directory(roms_base + current_rel, false, current_sys);
                         load_gamelist(roms_base + "/" + current_sys);
-                        sf_reset();
+                        sf_reset_system(current_sys);
                         gamelist_base_items = items;
                         apply_sort_filter(items, current_gamelist, current_sys, current_rel);
                     }
@@ -6604,7 +9226,7 @@ int main(int, char* argv[]) {
                     tex_star_filled = load_theme_image(renderer, "star_filled.png");
                     tex_star_empty  = load_theme_image(renderer, "star_empty.png");
                     update_carousel_textures(renderer, items, selected, &bg_cur, &dev_cur, &dev_prev, &dev_next, &ctrl_cur);
-                    slide_pos = theme_cfg.carousel_vertical ? 600.0f : 1024.0f;
+                    slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
                 }
                 // Key "1": prev music track / Key "3": next music track (carousel only)
                 if (!in_games && !music_tracks.empty() && music_enabled && !event.key.repeat) {
@@ -6649,32 +9271,41 @@ int main(int, char* argv[]) {
                     case SDLK_RSHIFT: vbtn = 6;  break; // Shift = SELECT (theme selector)
                     case SDLK_s:      vbtn = 7;  break; // S = START (collections)
                     case SDLK_TAB:    vbtn = 13; break; // Tab = SETTINGS (sort/filter)
+                    case SDLK_8:
+                    case SDLK_KP_8:   vbtn = 15; break; // 8 = keypad 8: toggle vertical/horizontal mode
                     default: break;
                 }
+                // Vertical mode: the arrow keys play the part of the GSG's built-in d-pad, so they are rotated like it
+                if (g_portrait && vbtn >= 29 && vbtn <= 32) vbtn = portrait_dpad(vbtn);
                 // Set held flags directly on first press (not via fake event, to avoid race with KEYUP)
                 if (!event.key.repeat) {
-                    if (event.key.keysym.sym == SDLK_LEFT)  { left_held  = true; left_hold_start  = tick; fast_scroll_next = tick + 2000; }
-                    if (event.key.keysym.sym == SDLK_RIGHT) { right_held = true; right_hold_start = tick; fast_scroll_next = tick + 2000; }
-                    if (event.key.keysym.sym == SDLK_UP)    { up_held    = true; up_hold_start    = tick; fast_scroll_next = tick + 2000; }
-                    if (event.key.keysym.sym == SDLK_DOWN)  { down_held  = true; down_hold_start  = tick; fast_scroll_next = tick + 2000; }
+                    if (vbtn == 30) { left_held  = true; left_hold_start  = tick; fast_scroll_next = tick + 2000; }
+                    if (vbtn == 31) { right_held = true; right_hold_start = tick; fast_scroll_next = tick + 2000; }
+                    if (vbtn == 29) { up_held    = true; up_hold_start    = tick; fast_scroll_next = tick + 2000; }
+                    if (vbtn == 32) { down_held  = true; down_hold_start  = tick; fast_scroll_next = tick + 2000; }
                 }
                 // Don't push fake event for repeated arrow keys (held flags already set)
                 bool is_directional = (event.key.keysym.sym == SDLK_UP || event.key.keysym.sym == SDLK_DOWN ||
                                        event.key.keysym.sym == SDLK_LEFT || event.key.keysym.sym == SDLK_RIGHT);
-                if (vbtn >= 0 && !(event.key.repeat && is_directional)) {
+                if (vbtn >= 0 && !(event.key.repeat && (is_directional || vbtn == 28))) {
                     SDL_Event fake;
                     SDL_memset(&fake, 0, sizeof(fake));
                     fake.type = SDL_JOYBUTTONDOWN;
                     fake.jbutton.button = (Uint8)vbtn;
+                    fake.jbutton.padding1 = PORT_FAKE_MARK; // already rotated above: launcher_poll must not rotate it again
                     SDL_PushEvent(&fake);
                 }
             }
             if (event.type == SDL_KEYUP) {
                 // Release directional holds on key release
-                if (event.key.keysym.sym == SDLK_LEFT)  { left_held  = false; }
-                if (event.key.keysym.sym == SDLK_RIGHT) { right_held = false; }
-                if (event.key.keysym.sym == SDLK_UP)    { up_held    = false; }
-                if (event.key.keysym.sym == SDLK_DOWN)  { down_held  = false; }
+                {
+                    int kb = event.key.keysym.sym == SDLK_LEFT ? 30 : event.key.keysym.sym == SDLK_RIGHT ? 31 : event.key.keysym.sym == SDLK_UP ? 29 : event.key.keysym.sym == SDLK_DOWN ? 32 : -1;
+                    if (kb >= 0 && g_portrait) kb = portrait_dpad(kb);
+                    if (kb == 30) left_held  = false;
+                    if (kb == 31) right_held = false;
+                    if (kb == 29) up_held    = false;
+                    if (kb == 32) down_held  = false;
+                }
             }
 #endif
             if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
@@ -6707,6 +9338,79 @@ int main(int, char* argv[]) {
                 }
                 if (tick < input_delay) continue;
                 int btn = event.jbutton.button; marquee_pos = -40.0f;
+                // Qualunque pressione reale conta come attività per lo screensaver.
+                screensaver_idle_timer = 0.0f;
+                if (screensaver_active) {
+                    ScreensaverEntry sv = (btn == 1 && screensaver_launch_on_a && screensaver_media_mode < 2 && screensaver_cur_idx >= 0)
+                                          ? screensaver_entry_at(screensaver_cur_idx) : ScreensaverEntry{};
+                    bool do_launch = !sv.rom_filename.empty();
+                    screensaver_clear_entry();
+                    screensaver_active = false;
+                    needs_art_update = true;
+                    if (!do_launch) { screensaver_resume_music(); continue; } // dismiss-only: non passare l'evento alla gestione normale
+                    // Lancio del gioco mostrato dallo screensaver - stessa sequenza di
+                    // pulizia pre-lancio / ripristino post-lancio del lancio normale dal
+                    // sistema (vedi "Lancio dal sistema normale" più sotto), solo con
+                    // percorso/game_id presi dal pool screensaver invece che da items[selected].
+                    stop_music();
+                    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+                    if (box_art)        { SDL_DestroyTexture(box_art);        box_art        = nullptr; }
+                    if (screenshot_tex) { SDL_DestroyTexture(screenshot_tex); screenshot_tex = nullptr; }
+                    if (marquee_tex)    { SDL_DestroyTexture(marquee_tex);    marquee_tex    = nullptr; }
+                    if (bg_cur)         { SDL_DestroyTexture(bg_cur);         bg_cur         = nullptr; }
+                    if (dev_cur)        { SDL_DestroyTexture(dev_cur);        dev_cur        = nullptr; }
+                    if (dev_prev)       { SDL_DestroyTexture(dev_prev);       dev_prev       = nullptr; }
+                    if (dev_next)       { SDL_DestroyTexture(dev_next);       dev_next       = nullptr; }
+                    if (ctrl_cur)       { SDL_DestroyTexture(ctrl_cur);       ctrl_cur       = nullptr; }
+                    if (list_bg_tex)    { SDL_DestroyTexture(list_bg_tex);    list_bg_tex    = nullptr; }
+                    clear_surface_cache();
+                    {
+                        const bool hdmi_script_exists = (access("/sdcard/start_local_sd_HDMI.sh", F_OK) == 0);
+                        const std::string launch_script = (hdmi_connected && hdmi_script_exists)
+                            ? "sh /sdcard/start_local_sd_HDMI.sh"
+                            : "sh /sdcard/start_local_sd.sh";
+                        std::string full_path = roms_base + "/" + sv.system + "/" + sv.rom_filename;
+                        std::string lp_disp = sv.rom_filename;
+                        { size_t d = lp_disp.find_last_of('.'); if (d != std::string::npos) lp_disp = lp_disp.substr(0, d); }
+                        const GameInfo* lp_gi = find_game_info_for_system(sv.system, lp_disp);
+                        if (lp_gi && !lp_gi->name.empty()) lp_disp = lp_gi->name;
+                        std::string lp_game_id = sv.system + "/" + sv.rom_filename;
+                        std::cerr << "[DEBUG] Lancio SCREENSAVER: " << full_path << std::endl;
+                        add_to_lastplayed(lp_game_id, sv.system, lp_disp);
+                        show_loading_image(renderer, roms_base + "/" + sv.system);
+                        run_game_cmd(renderer, launch_script + " \"\" \"\" \"\" \"" + full_path + "\"");
+                        blank_if_loading(renderer);
+                    }
+                    SDL_InitSubSystem(SDL_INIT_AUDIO);
+                    if (audio_device) { SDL_CloseAudioDevice(audio_device); audio_device = 0; }
+                    audio_device = SDL_OpenAudioDevice(NULL, 0, &target_spec, NULL, 0);
+                    if (music_enabled && !music_tracks.empty())
+                        start_music(music_tracks[music_track_index]);
+                    SDL_Delay(800);
+                    SDL_SetWindowFullscreen(window, 0);
+                    blank_if_loading(renderer);
+                    SDL_Delay(300);
+                    SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+                    blank_if_loading(renderer);
+                    SDL_RenderSetLogicalSize(renderer, 1024, 600);
+                    SDL_RaiseWindow(window);
+                    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+                    // two black frames: the loading image was drawn on both back buffers, one clear would leave it on the other
+                    for (int bf = 0; bf < 2; bf++) { SDL_RenderClear(renderer); SDL_RenderPresent(renderer); } g_loading_shown = false;
+                    portrait_resume(renderer); // vertical mode: the launcher comes back in the orientation it had before the game
+                    launcher_leds_profile();
+                    SDL_PumpEvents();
+                    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+                    last_tick = SDL_GetTicks();
+                    input_delay = last_tick + 300;
+                    left_held = right_held = up_held = down_held = false;
+                    fast_scroll_next = UINT32_MAX;
+                    list_bg_tex = load_texture_png_jpg(renderer, theme_p() + "bg/list_bg");
+                    if (!items.empty())
+                        update_carousel_textures(renderer, items, selected, &bg_cur, &dev_cur, &dev_prev, &dev_next, &ctrl_cur);
+                    needs_art_update = true;
+                    continue;
+                }
                 // Track directional holds for fast scroll (ARM only; native uses KEYDOWN directly)
                 if (btn == 30) { left_held  = true; left_hold_start  = tick; fast_scroll_next = tick + 2000; }
                 if (btn == 31) { right_held = true; right_hold_start = tick; fast_scroll_next = tick + 2000; }
@@ -6745,14 +9449,57 @@ int main(int, char* argv[]) {
                             input_delay = tick + 150;
                         }
                         // home_mode == 2 && !in_games: non fa nulla
+                    } else if (home_mode == 4) {
+                        // Avvia subito lo screensaver (anche se l'avvio automatico e' spento);
+                        // se non c'e' nulla da mostrare (nessun video/screenshot trovato) non fa niente.
+                        if (!screensaver_start()) play_sound(s_back);
                     }
                     // home_mode == 0: non fa nulla
                 }
+                if (btn == 15) { // keypad 8: horizontal -> vertical -> vertical turned 180 degrees -> horizontal (only for a theme that has a <theme>_V folder)
+                    if (hdmi_connected || !theme_has_v(current_theme)) { play_sound(s_back); input_delay = tick + 200; continue; }
+                    stop_video_preview();
+                    g_orient_pref = (g_orient_pref + 1) % 3;
+                    portrait_apply(renderer);
+                    save_options_settings();
+                    img_p = theme_p() + "images/";
+                    theme_cfg = load_theme_config(theme_p() + "theme.cfg");
+                    load_systems_desc();
+                    if (list_bg_tex) { SDL_DestroyTexture(list_bg_tex); list_bg_tex = nullptr; }
+                    list_bg_tex = load_texture_png_jpg(renderer, theme_p() + "bg/list_bg");
+                    if (tex_star_filled) { SDL_DestroyTexture(tex_star_filled); tex_star_filled = nullptr; }
+                    if (tex_star_empty)  { SDL_DestroyTexture(tex_star_empty);  tex_star_empty  = nullptr; }
+                    tex_star_filled = load_theme_image(renderer, "star_filled.png");
+                    tex_star_empty  = load_theme_image(renderer, "star_empty.png");
+                    reload_keep_music = true; reload_theme_images(); reload_keep_music = false;
+                    for (int i = 0; i <= 10; i++) {
+                        if (vol_icons[i]) { SDL_DestroyTexture(vol_icons[i]); vol_icons[i] = nullptr; }
+                        vol_icons[i] = load_theme_image(renderer, "vol_" + std::to_string(i) + ".png");
+                    }
+                    last_bg = "";
+                    update_carousel_textures(renderer, items, selected, &bg_cur, &dev_cur, &dev_prev, &dev_next, &ctrl_cur);
+                    slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
+                    clear_surface_cache();
+                    preload_start(items, selected, roms_base, theme_p());
+                    needs_art_update = true;
+                    play_sound(s_enter);
+                    input_delay = tick + 300;
+                    continue;
+                }
                 if (btn == 6 && !in_games) { // SELECT: apri selettore tema
                     stop_video_preview();
+                    bool refresh_systems = false;
                     bool theme_changed = show_theme_selector(renderer, font_path,
                                         &bg_cur, &dev_cur, &dev_prev, &dev_next,
-                                        &list_bg_tex, &ctrl_cur, items, selected);
+                                        &list_bg_tex, &ctrl_cur, items, selected,
+                                        &refresh_systems);
+                    // This menu runs its own blocking loop, so last_tick is
+                    // stale by however long it was left open - without this,
+                    // the next main-loop frame sees a huge dt and immediately
+                    // satisfies screensaver_idle_timer, firing the screensaver
+                    // right on exit. Closing the menu counts as activity too.
+                    last_tick = SDL_GetTicks();
+                    screensaver_idle_timer = 0.0f;
                     if (theme_changed) {
                         reload_theme_images();
                         for (int i = 0; i <= 10; i++) {
@@ -6763,10 +9510,31 @@ int main(int, char* argv[]) {
                         items = build_main_carousel(); selected = 0; last_bg = "";
                         rebuild_system_list();
                         update_carousel_textures(renderer, items, selected, &bg_cur, &dev_cur, &dev_prev, &dev_next, &ctrl_cur);
-                        slide_pos = theme_cfg.carousel_vertical ? 600.0f : 1024.0f;
+                        slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
                         // Restart preloader: new theme → new image paths, clear surface cache
                         clear_surface_cache();
-                        preload_start(items, roms_base, theme_p());
+                        preload_start(items, selected, roms_base, theme_p());
+                    } else if (refresh_systems) {
+                        // TOOLS > Refresh System List: rileggi le config che dipendono dai
+                        // sistemi presenti su disco (estensioni rom, superfolder, nomi/ordine
+                        // custom), poi ricostruisci il carousel senza riavviare il launcher.
+                        load_extensions_cfg(base_p + "extensions_cfg.txt");
+                        load_superfolders();
+                        load_systems_desc();
+                        load_systems_order();
+                        // ROMs may have been added/removed since startup: drop every cached
+                        // game count (after stopping the preload worker, so it cannot write a
+                        // stale value back) so the carousel recounts from disk.
+                        preload_stop_join();
+                        invalidate_all_game_counts();
+                        if (screensaver_pool_wanted()) build_screensaver_pool_async();
+                        carousel_stack.clear(); current_sf_node = nullptr;
+                        items = build_main_carousel(); selected = 0; last_bg = "";
+                        rebuild_system_list();
+                        update_carousel_textures(renderer, items, selected, &bg_cur, &dev_cur, &dev_prev, &dev_next, &ctrl_cur);
+                        slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
+                        clear_surface_cache();
+                        preload_start(items, selected, roms_base, theme_p());
                     }
                     input_delay = tick + 300;
                     continue;
@@ -6813,6 +9581,11 @@ int main(int, char* argv[]) {
                     int del_idx = -1;
                     int res = show_search_menu(renderer, font_path, search_bg, items, gl_ptr, search_label,
                                               in_games && !in_favorites && !in_lastplayed && !in_collection, &del_idx);
+                    // Same reasoning as show_theme_selector above: reset the
+                    // dt baseline and idle timer so the screensaver can't
+                    // fire immediately on exiting a menu left open a while.
+                    last_tick = SDL_GetTicks();
+                    screensaver_idle_timer = 0.0f;
                     if (del_idx >= 0 && del_idx < (int)items.size()) {
                         // Elimina il file ROM dal disco
                         std::string del_name = items[del_idx].name;
@@ -6854,7 +9627,7 @@ int main(int, char* argv[]) {
                         if (!in_games) {
                             update_carousel_textures(renderer, items, selected,
                                                      &bg_cur, &dev_cur, &dev_prev, &dev_next, &ctrl_cur);
-                            slide_pos = theme_cfg.carousel_vertical ? 600.0f : 1024.0f;
+                            slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
                             last_bg = "";
                             if (search_direct_enter && !items[selected].is_superfolder) {
                                 // Entra direttamente nel sistema (simula A: avvia bounce)
@@ -6903,7 +9676,7 @@ int main(int, char* argv[]) {
                             else if (items[selected].is_collection) g_count = (int)collection_games.at(items[selected].name).size();
                             else g_count = count_games_recursive(roms_base + "/" + items[selected].name, items[selected].name);
                         }
-                        slide_pos = theme_cfg.carousel_vertical ? 600.0f : 1024.0f;
+                        slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
                         slide_dir = -1;
                         left_held = right_held = up_held = down_held = false;
                         fast_scroll_next = UINT32_MAX;
@@ -6957,7 +9730,7 @@ int main(int, char* argv[]) {
                             rebuild_system_list();
                             update_carousel_textures(renderer, items, selected, &bg_cur, &dev_cur, &dev_prev, &dev_next, &ctrl_cur);
                             last_bg = ""; g_count = 0;
-                            slide_pos = theme_cfg.carousel_vertical ? 600.0f : 1024.0f;
+                            slide_pos = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
                             slide_dir = 1;
                             left_held = right_held = up_held = down_held = false;
                             fast_scroll_next = UINT32_MAX;
@@ -6989,7 +9762,12 @@ int main(int, char* argv[]) {
                         stop_video_preview();
                         const auto& active_gl = current_gamelist.empty() ? sf_aux_gl : current_gamelist;
                         SDL_Texture* sf_bg = list_bg_tex ? list_bg_tex : bg_cur; // usa il bg della gamelist, come fa la search
-                        bool sf_changed = show_sort_filter_menu(renderer, font_path, sf_bg, active_gl);
+                        bool sf_changed = show_sort_filter_menu(renderer, font_path, sf_bg, active_gl, in_favorites, names_key_now());
+                        // Same reasoning as show_theme_selector above: reset the
+                        // dt baseline and idle timer so the screensaver can't
+                        // fire immediately on exiting a menu left open a while.
+                        last_tick = SDL_GetTicks();
+                        screensaver_idle_timer = 0.0f;
                         if (sf_changed) {
                             int old_sel = selected;
                             apply_sort_filter(items, active_gl, current_sys, current_rel);
@@ -7012,6 +9790,8 @@ int main(int, char* argv[]) {
                                         [&](const FavoriteGame& f){ return f.game_id == game_id; });
                                     if (it != favorites_list.end()) favorites_list.erase(it);
                                     items = load_favorites_as_items();
+                                    gamelist_base_items = items; build_sf_aux_for_favs();
+                                    apply_sort_filter(items, sf_aux_gl, "", ""); // keep the current sort / filters
                                     selected = std::min(selected, std::max(0, (int)items.size() - 1));
                                 }
                             } else if (in_lastplayed) {
@@ -7107,11 +9887,17 @@ int main(int, char* argv[]) {
                                 if (in_collection) { cur_idx = nsys3 + 1; for (int ci = 0; ci < ncol3; ci++) if (collection_names[ci] == current_collection_name) { cur_idx = nsys3 + 1 + ci; break; } }
                                 else if (!in_favorites && !in_lastplayed) for (int si = 0; si < nsys3; si++) if (system_list[si] == current_sys) { cur_idx = si + 1; break; }
                                 cur_idx = (cur_idx + 1) % tot3;
-                                if (cur_idx == 0) { in_favorites = true; in_lastplayed = false; in_collection = false; current_collection_name = ""; items = load_favorites_as_items(); current_rel = ""; current_sys = ""; current_gamelist.clear(); sf_reset(); gamelist_base_items = items; build_sf_aux_for_favs(); apply_sort_filter(items, sf_aux_gl, "", ""); last_main_sel = 0;
+                                if (cur_idx == 0) { in_favorites = true; in_lastplayed = false; in_collection = false; current_collection_name = ""; items = load_favorites_as_items(); current_rel = ""; current_sys = ""; current_gamelist.clear(); sf_reset_favorites(); gamelist_base_items = items; build_sf_aux_for_favs(); apply_sort_filter(items, sf_aux_gl, "", ""); last_main_sel = 0;
                                 } else if (cur_idx == nsys3 + 1 + ncol3) { in_lastplayed = true; in_favorites = false; in_collection = false; current_collection_name = ""; items = load_lastplayed_as_items(); current_rel = ""; current_sys = ""; current_gamelist.clear(); sf_reset(); sf_sort_mode = SF_SORT_PLAYORDER; gamelist_base_items = items; build_sf_aux_for_lp(); apply_sort_filter(items, sf_aux_gl, "", ""); last_main_sel = nsys3 + 1 + ncol3;
                                 } else if (cur_idx > nsys3 && cur_idx < nsys3 + 1 + ncol3) { int ci = cur_idx - nsys3 - 1; in_collection = true; in_favorites = false; in_lastplayed = false; current_collection_name = collection_names[ci]; items = build_collection_items(current_collection_name); current_rel = ""; current_sys = ""; current_gamelist.clear(); sf_reset(); gamelist_base_items = items; build_sf_aux_for_col(current_collection_name); apply_sort_filter(items, sf_aux_gl, "", ""); last_main_sel = cur_idx;
-                                } else { in_favorites = false; in_lastplayed = false; in_collection = false; current_collection_name = ""; current_sys = system_list[cur_idx - 1]; current_rel = "/" + current_sys; items = scan_directory(roms_base + current_rel, false, current_sys); load_gamelist(roms_base + "/" + current_sys); sf_reset(); gamelist_base_items = items; apply_sort_filter(items, current_gamelist, current_sys, current_rel); last_main_sel = cur_idx; }
+                                } else { in_favorites = false; in_lastplayed = false; in_collection = false; current_collection_name = ""; current_sys = system_list[cur_idx - 1]; current_rel = "/" + current_sys; items = scan_directory(roms_base + current_rel, false, current_sys); load_gamelist(roms_base + "/" + current_sys); sf_reset_system(current_sys); gamelist_base_items = items; apply_sort_filter(items, current_gamelist, current_sys, current_rel); last_main_sel = cur_idx; }
                             }
+                            // Il cambio sistema/collection in 3dbox non svuotava la cache
+                            // delle texture (box3d_cache è indicizzata per posizione, non
+                            // per sistema): con selected resettato a 0, gli indici della
+                            // cache del sistema precedente ricadevano ancora nel range
+                            // "visibile" e venivano riusati invece di essere ricaricati.
+                            { for (auto& kv : box3d_cache) SDL_DestroyTexture(kv.second); box3d_cache.clear(); }
                             selected = 0; scroll = 0; needs_art_update = true; selection_timer = tick;
                             play_sound(s_click);
                         } else {
@@ -7130,11 +9916,12 @@ int main(int, char* argv[]) {
                                 if (in_collection) { cur_idx = nsys3 + 1; for (int ci = 0; ci < ncol3; ci++) if (collection_names[ci] == current_collection_name) { cur_idx = nsys3 + 1 + ci; break; } }
                                 else if (!in_favorites && !in_lastplayed) for (int si = 0; si < nsys3; si++) if (system_list[si] == current_sys) { cur_idx = si + 1; break; }
                                 cur_idx = (cur_idx - 1 + tot3) % tot3;
-                                if (cur_idx == 0) { in_favorites = true; in_lastplayed = false; in_collection = false; current_collection_name = ""; items = load_favorites_as_items(); current_rel = ""; current_sys = ""; current_gamelist.clear(); sf_reset(); gamelist_base_items = items; build_sf_aux_for_favs(); apply_sort_filter(items, sf_aux_gl, "", ""); last_main_sel = 0;
+                                if (cur_idx == 0) { in_favorites = true; in_lastplayed = false; in_collection = false; current_collection_name = ""; items = load_favorites_as_items(); current_rel = ""; current_sys = ""; current_gamelist.clear(); sf_reset_favorites(); gamelist_base_items = items; build_sf_aux_for_favs(); apply_sort_filter(items, sf_aux_gl, "", ""); last_main_sel = 0;
                                 } else if (cur_idx == nsys3 + 1 + ncol3) { in_lastplayed = true; in_favorites = false; in_collection = false; current_collection_name = ""; items = load_lastplayed_as_items(); current_rel = ""; current_sys = ""; current_gamelist.clear(); sf_reset(); sf_sort_mode = SF_SORT_PLAYORDER; gamelist_base_items = items; build_sf_aux_for_lp(); apply_sort_filter(items, sf_aux_gl, "", ""); last_main_sel = nsys3 + 1 + ncol3;
                                 } else if (cur_idx > nsys3 && cur_idx < nsys3 + 1 + ncol3) { int ci = cur_idx - nsys3 - 1; in_collection = true; in_favorites = false; in_lastplayed = false; current_collection_name = collection_names[ci]; items = build_collection_items(current_collection_name); current_rel = ""; current_sys = ""; current_gamelist.clear(); sf_reset(); gamelist_base_items = items; build_sf_aux_for_col(current_collection_name); apply_sort_filter(items, sf_aux_gl, "", ""); last_main_sel = cur_idx;
-                                } else { in_favorites = false; in_lastplayed = false; in_collection = false; current_collection_name = ""; current_sys = system_list[cur_idx - 1]; current_rel = "/" + current_sys; items = scan_directory(roms_base + current_rel, false, current_sys); load_gamelist(roms_base + "/" + current_sys); sf_reset(); gamelist_base_items = items; apply_sort_filter(items, current_gamelist, current_sys, current_rel); last_main_sel = cur_idx; }
+                                } else { in_favorites = false; in_lastplayed = false; in_collection = false; current_collection_name = ""; current_sys = system_list[cur_idx - 1]; current_rel = "/" + current_sys; items = scan_directory(roms_base + current_rel, false, current_sys); load_gamelist(roms_base + "/" + current_sys); sf_reset_system(current_sys); gamelist_base_items = items; apply_sort_filter(items, current_gamelist, current_sys, current_rel); last_main_sel = cur_idx; }
                             }
+                            { for (auto& kv : box3d_cache) SDL_DestroyTexture(kv.second); box3d_cache.clear(); }
                             selected = 0; scroll = 0; needs_art_update = true; selection_timer = tick;
                             play_sound(s_click);
                         } else {
@@ -7160,17 +9947,17 @@ int main(int, char* argv[]) {
                             // Inside a SuperFolder: cycle tra sistemi E collection del SF
                             navigate_sf(btn == 31 ? +1 : -1);
                         } else {
-                        // Indice corrente: FAVORITES=0, sistemi=1..N, LAST PLAYED=N+1, collezioni=N+2..
+                        // Indice corrente (stesso ordine del carousel e del 3dbox): FAVORITES=0, sistemi=1..N, collezioni=N+1..N+C, LAST PLAYED=N+C+1
                         int nsys = (int)system_list.size();
                         int ncol = (int)collection_names.size();
                         int total = nsys + 2 + ncol;
                         int cur_idx = 0;
                         if (in_favorites)   cur_idx = 0;
-                        else if (in_lastplayed) cur_idx = nsys + 1;
+                        else if (in_lastplayed) cur_idx = nsys + 1 + ncol;
                         else if (in_collection) {
-                            cur_idx = nsys + 2;
+                            cur_idx = nsys + 1;
                             for (int ci = 0; ci < ncol; ci++)
-                                if (collection_names[ci] == current_collection_name) { cur_idx = nsys + 2 + ci; break; }
+                                if (collection_names[ci] == current_collection_name) { cur_idx = nsys + 1 + ci; break; }
                         } else {
                             for (int si = 0; si < nsys; si++)
                                 if (system_list[si] == current_sys) { cur_idx = si + 1; break; }
@@ -7187,17 +9974,17 @@ int main(int, char* argv[]) {
                             in_favorites = true; in_lastplayed = false; in_collection = false; current_collection_name = "";
                             items = load_favorites_as_items();
                             current_rel = ""; current_sys = ""; current_gamelist.clear();
-                            sf_reset(); gamelist_base_items = items; build_sf_aux_for_favs(); apply_sort_filter(items, sf_aux_gl, "", "");
+                            sf_reset_favorites(); gamelist_base_items = items; build_sf_aux_for_favs(); apply_sort_filter(items, sf_aux_gl, "", "");
                             last_main_sel = 0;
-                        } else if (cur_idx == nsys + 1) {
+                        } else if (cur_idx == nsys + 1 + ncol) {
                             in_lastplayed = true; in_favorites = false; in_collection = false; current_collection_name = "";
                             items = load_lastplayed_as_items();
                             current_rel = ""; current_sys = ""; current_gamelist.clear();
                             sf_reset(); sf_sort_mode = SF_SORT_PLAYORDER; gamelist_base_items = items; build_sf_aux_for_lp(); apply_sort_filter(items, sf_aux_gl, "", "");
-                            last_main_sel = nsys + 1;
-                        } else if (cur_idx > nsys + 1) {
+                            last_main_sel = nsys + 1 + ncol;
+                        } else if (cur_idx > nsys) {
                             // Vai a una collezione
-                            int ci = cur_idx - nsys - 2;
+                            int ci = cur_idx - nsys - 1;
                             in_collection = true; in_favorites = false; in_lastplayed = false;
                             current_collection_name = collection_names[ci];
                             items = build_collection_items(current_collection_name);
@@ -7211,7 +9998,7 @@ int main(int, char* argv[]) {
                             current_rel = "/" + current_sys;
                             items = scan_directory(roms_base + current_rel, false, current_sys);
                             load_gamelist(roms_base + "/" + current_sys);
-                            sf_reset(); gamelist_base_items = items;
+                            sf_reset_system(current_sys); gamelist_base_items = items;
                             apply_sort_filter(items, current_gamelist, current_sys, current_rel);
                             last_main_sel = cur_idx;
                         }
@@ -7267,38 +10054,6 @@ int main(int, char* argv[]) {
                             // SDL_QuitSubSystem(JOYSTICK) + SDL_InitSubSystem(JOYSTICK) al ritorno
                             // impiegava 8-10s su GSG (enumerazione di molti device virtuali agpio-keys)
                             // bloccando completamente il thread UI.
-                            // LED management before launch: do NOT call gsgparm here.
-                            // start_local_sd.sh sets game-specific LEDs for each system
-                            // via direct sysfs writes — any prior gsgparm call with -0 all
-                            // sets a persistent locked state that prevents those writes.
-                            // The launcher LED layout is restored after the game exits.
-#ifndef CROSS_PLATFORM
-                            // Imposta stato LED prima del lancio del gioco
-                            system("echo 0 > /sys/class/leds/key_led1/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led2/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led3/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led4/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led5/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led6/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led7/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led8/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led9/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led10/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led11/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led12/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led13/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led14/brightness 2>/dev/null");
-                            system("echo 255 > /sys/class/leds/key_led15/brightness 2>/dev/null");
-                            system("echo 255 > /sys/class/leds/key_led16/brightness 2>/dev/null");
-                            system("echo 255 > /sys/class/leds/key_led17/brightness 2>/dev/null");
-                            system("echo 255 > /sys/class/leds/key_led18/brightness 2>/dev/null");
-                            system("echo 255 > /sys/class/leds/key_led19/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led20/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led21/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led22/brightness 2>/dev/null");
-                            system("echo 0 > /sys/class/leds/key_led23/brightness 2>/dev/null");
-                            SDL_Delay(1000); // attendi 1 secondo prima di lanciare il gioco
-#endif
                             {
                                 const bool hdmi_script_exists = (access("/sdcard/start_local_sd_HDMI.sh", F_OK) == 0);
                                 const std::string launch_script = (hdmi_connected && hdmi_script_exists)
@@ -7322,7 +10077,9 @@ int main(int, char* argv[]) {
                                 }
                                 std::cerr << "[DEBUG] Lancio " << (in_favorites ? "FAVORITES" : in_lastplayed ? "LAST PLAYED" : "COLLECTION") << ": " << full_path << std::endl;
                                 add_to_lastplayed(gid, lp_sys, lp_disp);
-                                system((launch_script + " \"\" \"\" \"\" \"" + full_path + "\"").c_str());
+                                show_loading_image(renderer, roms_base + "/" + lp_sys);
+                                run_game_cmd(renderer, launch_script + " \"\" \"\" \"\" \"" + full_path + "\"");
+                                blank_if_loading(renderer);
                             } else {
                                 // Lancio dal sistema normale
                                 std::string full_path = roms_base + current_rel + "/" + items[selected].name;
@@ -7334,7 +10091,9 @@ int main(int, char* argv[]) {
                                 const GameInfo* lp_gi = find_game_info(lp_disp);
                                 if (lp_gi && !lp_gi->name.empty()) lp_disp = lp_gi->name;
                                 add_to_lastplayed(lp_game_id, current_sys, lp_disp);
-                                system((launch_script + " \"\" \"\" \"\" \"" + full_path + "\"").c_str());
+                                show_loading_image(renderer, roms_base + "/" + current_sys);
+                                run_game_cmd(renderer, launch_script + " \"\" \"\" \"\" \"" + full_path + "\"");
+                                blank_if_loading(renderer);
                             }
                             }
 
@@ -7351,24 +10110,22 @@ int main(int, char* argv[]) {
                             // Se nuovi device sono stati aggiunti, SDL_JOYDEVICEADDED li
                             // gestisce automaticamente nel loop eventi principale.
 
-                            // --- RIPRISTINO LED LAUNCHER ---
-                            // Restore the launcher LED layout immediately on return.
-                            // The low-battery blink thread will be restarted automatically
-                            // by the battery monitoring loop on the next tick if needed.
-                            system("/sdcard/bin/gsgparm -k 21 -0 all -1 dpad,A,B,X,Y,1,3,7,9,L1,R1 2>/dev/null");
-                            // --------------------------------
 
                             // --- RIPRISTINO DISPLAY POST-GIOCO ---
                             // Retroarch releases HDMI on exit; force SDL to re-acquire it
                             SDL_Delay(800);
                             SDL_SetWindowFullscreen(window, 0);
+                            blank_if_loading(renderer);
                             SDL_Delay(300);
                             SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+                            blank_if_loading(renderer);
                             SDL_RenderSetLogicalSize(renderer, 1024, 600);
                             SDL_RaiseWindow(window);
                             SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-                            SDL_RenderClear(renderer);
-                            SDL_RenderPresent(renderer);
+                            // two black frames: the loading image was drawn on both back buffers, one clear would leave it on the other
+                            for (int bf = 0; bf < 2; bf++) { SDL_RenderClear(renderer); SDL_RenderPresent(renderer); } g_loading_shown = false;
+                    portrait_resume(renderer); // vertical mode: the launcher comes back in the orientation it had before the game
+                    launcher_leds_profile();
                             SDL_PumpEvents();
                             SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
                             last_tick = SDL_GetTicks();
@@ -7385,6 +10142,8 @@ int main(int, char* argv[]) {
                             // Refresh items se siamo in last played: l'ordine è cambiato
                             if (in_lastplayed) {
                                 items = load_lastplayed_as_items();
+                                // box3d_cache is keyed by list position: the list was reordered, so the cached boxes belong to other games
+                                { for (auto& kv : box3d_cache) SDL_DestroyTexture(kv.second); box3d_cache.clear(); }
                                 selected = 0; scroll = 0;
                                 selection_timer = last_tick;
                             }
@@ -7424,7 +10183,7 @@ int main(int, char* argv[]) {
                                 else if (items[selected].name == "LAST PLAYED") g_count = (int)lastplayed_list.size();
                                 else if (items[selected].is_superfolder) g_count = 0;
                                 else if (items[selected].is_collection) g_count = (int)collection_games.at(items[selected].name).size();
-                                else g_count = count_games_recursive(roms_base + "/" + items[selected].name, items[selected].name);
+                                else g_count = count_games_fresh(roms_base + "/" + items[selected].name, items[selected].name);
                             }
                             if (music_enabled && !music_tracks.empty()) start_music(music_tracks[music_track_index]);
                         } else {
@@ -7454,7 +10213,7 @@ int main(int, char* argv[]) {
                                     if (items[selected].name == "FAVORITES") g_count = (int)favorites_list.size();
                                     else if (items[selected].name == "LAST PLAYED") g_count = (int)lastplayed_list.size();
                                     else if (items[selected].is_superfolder) g_count = 0;
-                                    else g_count = count_games_recursive(roms_base + "/" + items[selected].name, items[selected].name);
+                                    else g_count = count_games_fresh(roms_base + "/" + items[selected].name, items[selected].name);
                                 }
                                 if (music_enabled && !music_tracks.empty()) start_music(music_tracks[music_track_index]);
                             } else {
@@ -7587,18 +10346,19 @@ int main(int, char* argv[]) {
             }
         }
 
+        screen_w = g_portrait ? g_sw : screen_w0; screen_h = g_portrait ? g_sh : screen_h0;
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255); SDL_RenderClear(renderer);
      // fine 3° parte   
         if (!in_games) {
             if (bg_cur) {
                 // Parallax: bg si sposta leggermente nella stessa direzione della slide ma più lentamente
-                float slide_max_par = theme_cfg.carousel_vertical ? 600.0f : 1024.0f;
+                float slide_max_par = theme_cfg.carousel_vertical ? (float)g_sh : (float)g_sw;
                 float par_raw = (slide_pos < slide_max_par) ? (slide_max_par - slide_pos) * (float)slide_dir : 0.0f;
                 int par_px = !theme_cfg.carousel_vertical ? (int)(par_raw * 0.06f) : 0;
                 int par_py = theme_cfg.carousel_vertical  ? (int)(par_raw * 0.06f) : 0;
                 int ovr_x = std::abs(par_px) + 4;
                 int ovr_y = std::abs(par_py) + 4;
-                SDL_Rect r = { par_px - ovr_x, par_py - ovr_y, 1024 + ovr_x * 2, 600 + ovr_y * 2 };
+                SDL_Rect r = { par_px - ovr_x, par_py - ovr_y, g_sw + ovr_x * 2, g_sh + ovr_y * 2 };
                 SDL_RenderCopy(renderer, bg_cur, NULL, &r);
             }
             // --- VIGNETTE ai bordi ---
@@ -7610,8 +10370,8 @@ int main(int, char* argv[]) {
                 for (int s = 0; s < steps; s++) {
                     Uint8 a = (Uint8)(theme_cfg.carousel_vignette_alpha * (steps - s) / steps);
                     SDL_SetRenderDrawColor(renderer, 0, 0, 0, a);
-                    SDL_Rect rl = { s * sw, 0, sw, 600 };
-                    SDL_Rect rr = { 1024 - (s + 1) * sw, 0, sw, 600 };
+                    SDL_Rect rl = { s * sw, 0, sw, g_sh };
+                    SDL_Rect rr = { g_sw - (s + 1) * sw, 0, sw, g_sh };
                     SDL_RenderFillRect(renderer, &rl);
                     SDL_RenderFillRect(renderer, &rr);
                 }
@@ -7646,13 +10406,13 @@ int main(int, char* argv[]) {
                 idle_scale = 1.0f + sinf(carousel_idle_time * theme_cfg.carousel_idle_zoom_speed * 2.0f * 3.14159265f) * theme_cfg.carousel_idle_zoom_amp;
             }
             if (theme_cfg.carousel_vertical) {
-                float slide_max = 600.0f;
+                float slide_max = (float)g_sh;
                 float anim_off = (slide_max - slide_pos) * slide_dir;
                 draw_device(dev_prev, (float)theme_cfg.carousel_cur_x, (float)theme_cfg.carousel_prev_y + anim_off, theme_cfg.carousel_side_scale, theme_cfg.carousel_side_alpha);
                 draw_device(dev_next, (float)theme_cfg.carousel_cur_x, (float)theme_cfg.carousel_next_y + anim_off, theme_cfg.carousel_side_scale, theme_cfg.carousel_side_alpha);
                 draw_device(dev_cur,  (float)theme_cfg.carousel_cur_x, (float)theme_cfg.carousel_y_center + anim_off + float_off, idle_scale * bounce_scale, 1.0f);
             } else {
-                float anim_off = (1024.0f - slide_pos) * slide_dir;
+                float anim_off = ((float)g_sw - slide_pos) * slide_dir;
                 draw_device(dev_prev, (float)theme_cfg.carousel_prev_x + anim_off, (float)theme_cfg.carousel_y_center, theme_cfg.carousel_side_scale, theme_cfg.carousel_side_alpha);
                 draw_device(dev_next, (float)theme_cfg.carousel_next_x + anim_off, (float)theme_cfg.carousel_y_center, theme_cfg.carousel_side_scale, theme_cfg.carousel_side_alpha);
                 draw_device(dev_cur,  (float)theme_cfg.carousel_cur_x  + anim_off, (float)theme_cfg.carousel_y_center + float_off, idle_scale * bounce_scale, 1.0f);
@@ -7809,7 +10569,8 @@ int main(int, char* argv[]) {
             }
 
             // --- RENDERING BOXART / VIDEO / NO_ART ---
-            if (items.empty() || !items[selected].is_dir) {
+            // (a folder shows only its own folder.png/jpg picture, when it has one: no video, no no_art)
+            if (items.empty() || !items[selected].is_dir || screenshot_tex) {
             {
                 // pre_video_art: screenshot shown before/during video fade
                 // Fallback chain: screenshot → (video) → no_art
@@ -7967,7 +10728,24 @@ int main(int, char* argv[]) {
                 if (gi) {
                 // Game name in configured favorite/accent color
                 std::string display_name = !gi->name.empty() ? gi->name : gname;
-                draw_text(renderer, font_20, display_name, theme_cfg.game_name_x, theme_cfg.game_name_y, theme_cfg.font_medium, theme_cfg.color_favorite);
+                // A very long title must not run off the screen: limit it to the width of
+                // the description field and scroll it horizontally (same style/speed as
+                // the game list marquee) when it does not fit.
+                {
+                    int nm_lim = theme_cfg.desc_max_w, nm_tw = 0, nm_th = 0;
+                    if (ttf_available && font_20) {
+                        if (ttf_size_utf8(font_20, display_name.c_str(), &nm_tw, &nm_th) < 0) nm_tw = 0;
+                    } else nm_tw = (int)display_name.size() * theme_cfg.font_medium * 6 / 10;
+                    if (nm_lim > 0 && nm_tw > nm_lim) {
+                        name_marquee_pos += 60.0f * dt;
+                        if (name_marquee_pos > (float)(nm_tw - nm_lim + 40)) name_marquee_pos = -40.0f;
+                        draw_text_scissored(renderer, font_20, display_name, theme_cfg.game_name_x, theme_cfg.game_name_y, theme_cfg.font_medium, nm_lim,
+                                            (name_marquee_pos < 0 ? 0 : (int)name_marquee_pos), theme_cfg.color_favorite);
+                    } else {
+                        name_marquee_pos = -40.0f;
+                        draw_text(renderer, font_20, display_name, theme_cfg.game_name_x, theme_cfg.game_name_y, theme_cfg.font_medium, theme_cfg.color_favorite);
+                    }
+                }
                 // Description with vertical scroll
                 if (!gi->desc.empty()) {
                     int desc_x = theme_cfg.desc_x, desc_y = theme_cfg.desc_y, desc_max_w = theme_cfg.desc_max_w;
@@ -8175,7 +10953,8 @@ int main(int, char* argv[]) {
                             }
                             size_t bdot = bn.find_last_of('.');
                             if (bdot != std::string::npos) bn = bn.substr(0, bdot);
-                            if (show_gamelist_names || in_favorites || in_lastplayed || in_collection) {
+                            std::string rom_name_b = bn;
+                            if (names_mode_now() != 1) {
                                 const GameInfo* gi_b = nullptr;
                                 if (bidx < (int)items.size() && !items[bidx].game_id.empty()) {
                                     std::string col_sys, col_fn;
@@ -8184,9 +10963,10 @@ int main(int, char* argv[]) {
                                     gi_b = find_game_info_for_system(col_sys, col_fn);
                                 } else
                                     gi_b = find_game_info(bn);
-                                if (gi_b && !gi_b->name.empty()) bn = gi_b->name;
+                                if (gi_b && !gi_b->name.empty())
+                                    bn = (names_mode_now() == 3 && gi_b->name != rom_name_b) ? (gi_b->name + " (" + rom_name_b + ")") : gi_b->name;
                             }
-                            if ((in_favorites || in_lastplayed) && bidx < (int)items.size() && !items[bidx].game_id.empty()) {
+                            if (((in_favorites && show_favorites_system_name) || in_lastplayed) && bidx < (int)items.size() && !items[bidx].game_id.empty()) {
                                 std::string sys_b, fn_b;
                                 split_game_id(items[bidx].game_id, sys_b, fn_b);
                                 bn = "[" + get_system_fullname(sys_b) + "] " + bn;
@@ -8248,8 +11028,10 @@ int main(int, char* argv[]) {
                         dn = (sl != std::string::npos) ? gid.substr(sl + 1) : gid;
                     }
                     size_t dot = dn.find_last_of("."); if (dot != std::string::npos) dn = dn.substr(0, dot);
-                    // Favoriti/lastplayed/collection cercano sempre il nome da gamelist
-                    if (show_gamelist_names || in_favorites || in_lastplayed || in_collection) {
+                    std::string rom_name_i = dn;
+                    // Quale nome mostrare dipende dalla lista (sistema / Favorites / Last Played / collection)
+                    const int nm_list = names_mode_now();
+                    if (nm_list != 1) {
                         const GameInfo* gi_l = nullptr;
                         if (!items[idx].game_id.empty()) {
                             std::string col_sys, col_fn;
@@ -8258,10 +11040,11 @@ int main(int, char* argv[]) {
                             gi_l = find_game_info_for_system(col_sys, col_fn);
                         } else
                             gi_l = find_game_info(dn);
-                        if (gi_l && !gi_l->name.empty()) dn = gi_l->name;
+                        if (gi_l && !gi_l->name.empty())
+                            dn = (nm_list == 3 && gi_l->name != rom_name_i) ? (gi_l->name + " (" + rom_name_i + ")") : gi_l->name;
                     }
                 }
-                if ((in_favorites || in_lastplayed) && idx < (int)items.size() && !items[idx].game_id.empty()) {
+                if (((in_favorites && show_favorites_system_name) || in_lastplayed) && idx < (int)items.size() && !items[idx].game_id.empty()) {
                     std::string sys_i, fn_i;
                     split_game_id(items[idx].game_id, sys_i, fn_i);
                     dn = "[" + get_system_fullname(sys_i) + "] " + dn;
@@ -8431,9 +11214,9 @@ int main(int, char* argv[]) {
                     std::string sf_hint;
                     static const char* sort_short[] = {
                         "A-Z","Z-A","Year(old)","Year(new)",
-                        "Rat↓","Rat↑","GRat↓","GRat↑","Genre","Play Order"
+                        "Rat↓","Rat↑","GRat↓","GRat↑","Genre","Play Order","System A-Z","System Z-A"
                     };
-                    if (sf_sort_mode != 0 && sf_sort_mode < 10)
+                    if (sf_sort_mode != 0 && sf_sort_mode < 12)
                         sf_hint += std::string("\xe2\x86\x91 ") + sort_short[sf_sort_mode];
                     if (!sf_filter_genre.empty())     { if (!sf_hint.empty()) sf_hint += "  |  "; sf_hint += "Genre: " + sf_filter_genre; }
                     if (!sf_filter_developer.empty()) { if (!sf_hint.empty()) sf_hint += "  |  "; sf_hint += "Dev: " + sf_filter_developer; }
@@ -8461,12 +11244,14 @@ int main(int, char* argv[]) {
                            {"SELECT", "Options  ", true}};
                 if (home_mode == 1) entries.push_back({"HOME", "Exit", true});
                 else if (home_mode == 2 || home_mode == 3) entries.push_back({"HOME", "Back  ", true});
+                else if (home_mode == 4) entries.push_back({"HOME", "Screensaver", true});
             } else {
                 entries = {{"L", " ", false}, {"R", "Change System  ", false},
                            {"L1", " ", false}, {"R1", "\xc2\xb1" "5  ", false},
                            {"A", "Enter  ", false}, {"SELECT", "Options  ", true}};
                 if (home_mode == 1) entries.push_back({"HOME", "Exit", true});
                 else if (home_mode == 3) entries.push_back({"HOME", "Favorites", true});
+                else if (home_mode == 4) entries.push_back({"HOME", "Screensaver", true});
                 // home_mode == 0: nessuna voce HOME; home_mode == 2 in carousel: non fa nulla, non mostrata
             }
 
@@ -8680,7 +11465,7 @@ int main(int, char* argv[]) {
             int tw = 0, th = 0;
             ttf_size_utf8(font_20, music_track_name_overlay.c_str(), &tw, &th);
             int box_w = tw + pad * 2 + 28; // 28 for music note icon space
-            int bx = (1024 - box_w) / 2, by = 600 - box_h - 14;
+            int bx = (g_sw - box_w) / 2, by = g_sh - box_h - 14;
             // Compute fade-out alpha in last 500ms
             Uint32 remain = music_track_name_until - tick;
             Uint8 alpha = (remain < 500) ? (Uint8)(remain * 255 / 500) : 220;
@@ -8716,11 +11501,11 @@ int main(int, char* argv[]) {
             int n = (int)(sizeof(entries) / sizeof(entries[0]));
             int pad = 24, row_h = 26, title_h = 36;
             int box_w = 440, box_h = pad * 2 + title_h + n * row_h;
-            int bx = (1024 - box_w) / 2, by = (600 - box_h) / 2;
+            int bx = (g_sw - box_w) / 2, by = (g_sh - box_h) / 2;
             // Overlay background
             SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
             SDL_SetRenderDrawColor(renderer, 10, 10, 30, 210);
-            SDL_Rect bg_r = { 0, 0, 1024, 600 }; SDL_RenderFillRect(renderer, &bg_r);
+            SDL_Rect bg_r = { 0, 0, g_sw, g_sh }; SDL_RenderFillRect(renderer, &bg_r);
             // Box
             SDL_SetRenderDrawColor(renderer, 30, 30, 60, 240);
             SDL_Rect box_r = { bx, by, box_w, box_h }; SDL_RenderFillRect(renderer, &box_r);
@@ -8741,7 +11526,160 @@ int main(int, char* argv[]) {
             draw_text(renderer, font_20, "Press F1 or Esc to close", bx + pad, by + box_h - pad, 16, gray);
         }
 #endif
+        // --- SCREENSAVER OVERLAY ---
+        // Disegnato per ultimo, sopra a tutto il resto del frame (stesso
+        // schema già usato per CRT/HUD/overlay vari in questo file) - niente
+        // da saltare/nascondere sotto, molto più sicuro che condizionare il
+        // rendering normale del carosello/gamelist.
+        if (screensaver_active) {
+            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+            SDL_RenderFillRect(renderer, NULL);
+
+            if (screensaver_media_mode == 3) {
+                // Blank: nothing to draw - just the black fill above (the backlight is off).
+            } else if (screensaver_media_mode == 2) {
+                // Static: dark screen + a muted clock, nothing decoded or
+                // loaded - the backlight is already dimmed (see
+                // screensaver_enter_static()), which is what actually saves
+                // battery on this LCD, not the on-screen content.
+                const int clk_sz = 56;
+                if (font_cache.find(clk_sz) == font_cache.end()) font_cache[clk_sz] = ttf_open_font(font_path, clk_sz);
+                TTF_Font* clock_font = font_cache.count(clk_sz) ? font_cache[clk_sz] : font_20;
+                if (clock_tz_index > 0) { setenv("TZ", clock_tz_name(clock_tz_index), 1); tzset(); }
+                time_t ss_now = time(nullptr);
+                struct tm* ss_tm = localtime(&ss_now);
+                SDL_Color clock_c = { 120, 120, 135, 255 };
+                // Anti image-retention: the whole screen content hops a few pixels
+                // every minute (in step with the clock), so no pixel keeps showing
+                // the same edge for hours. Max |shift| 13 px / 10 px stays well inside
+                // the 20 px / 16 px margins of the corner texts.
+                static const int SS_SHIFT[12][2] = { {0,0}, {9,-6}, {-8,7}, {13,5}, {-12,-8}, {5,10}, {-5,-10}, {12,-3}, {-13,4}, {7,8}, {-9,-4}, {3,-7} };
+                const int ssx = SS_SHIFT[(ss_now / 60) % 12][0], ssy = SS_SHIFT[(ss_now / 60) % 12][1];
+                if (clock_font) {
+                    char tbuf[16];
+                    const char* tfmt = (clock_format == 0) ? "%H:%M" : "%l:%M %p";
+                    strftime(tbuf, sizeof(tbuf), tfmt, ss_tm);
+                    int tw = 0, th = 0;
+                    if (ttf_size_utf8(clock_font, tbuf, &tw, &th) < 0) { tw = (int)strlen(tbuf) * clk_sz / 2; th = clk_sz; }
+                    draw_text(renderer, clock_font, tbuf, g_sw / 2 - tw / 2 + ssx, g_sh / 2 - th / 2 + ssy, clk_sz, clock_c, false);
+                    int date_bottom_y = g_sh / 2 + ssy + th / 2 + 16;
+                    if (font_20) {
+                        char dbuf[16];
+                        strftime(dbuf, sizeof(dbuf), "%m/%d/%Y", ss_tm);
+                        int dw = 0, dh = 0;
+                        if (ttf_size_utf8(font_20, dbuf, &dw, &dh) < 0) { dw = (int)strlen(dbuf) * 10; dh = 20; }
+                        draw_text(renderer, font_20, dbuf, g_sw / 2 - dw / 2 + ssx, date_bottom_y, 18, clock_c, false);
+                        date_bottom_y += dh + 10;
+                    }
+                    // Battery status, same muted color - respects the HUD's
+                    // show_battery toggle (off = user doesn't want battery
+                    // info shown at all). Always shown as a percentage here
+                    // regardless of show_battery_percent, since this screen
+                    // has no icon to fall back on.
+                    if (font_20 && show_battery && battery_pct >= 0) {
+                        std::string bbuf = "Battery: " + std::to_string(battery_pct) + "%";
+                        if (is_ch) bbuf += " (Charging)";
+                        int bw = 0, bh = 0;
+                        if (ttf_size_utf8(font_20, bbuf.c_str(), &bw, &bh) < 0) { bw = (int)bbuf.size() * 10; bh = 20; }
+                        draw_text(renderer, font_20, bbuf, g_sw / 2 - bw / 2 + ssx, date_bottom_y, 18, clock_c, false);
+                    }
+                }
+
+                // Branding, top-center: big title + smaller subtitle below it.
+                const int title_sz = 34;
+                if (font_cache.find(title_sz) == font_cache.end()) font_cache[title_sz] = ttf_open_font(font_path, title_sz);
+                TTF_Font* title_font = font_cache.count(title_sz) ? font_cache[title_sz] : clock_font;
+                if (title_font) {
+                    const char* title_txt = "GAMESTATION GO";
+                    int ttw = 0, tth = 0;
+                    if (ttf_size_utf8(title_font, title_txt, &ttw, &tth) < 0) { ttw = (int)strlen(title_txt) * title_sz / 2; tth = title_sz; }
+                    draw_text(renderer, title_font, title_txt, g_sw / 2 - ttw / 2 + ssx, 48 + ssy, title_sz, clock_c, false);
+                    if (font_20) {
+                        const char* sub_txt = "Community Custom Firmware";
+                        int stw = 0, sth = 0;
+                        if (ttf_size_utf8(font_20, sub_txt, &stw, &sth) < 0) { stw = (int)strlen(sub_txt) * 10; sth = 20; }
+                        draw_text(renderer, font_20, sub_txt, g_sw / 2 - stw / 2 + ssx, 48 + ssy + tth + 8, 18, clock_c, false);
+                    }
+                }
+
+                // Version footer, bottom corners: launcher build in green,
+                // SD card content build in red - lets you tell at a glance
+                // (without digging into TOOLS > INFO) whether the two are
+                // mismatched, which is the usual cause of "update didn't
+                // seem to apply" confusion.
+                if (font_20) {
+                    static const std::string sd_card_ver = []() {
+                        std::ifstream f("/mnt/sdcard/sd_card_version");
+                        std::string v((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                        while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
+                        return v.empty() ? std::string("N/A") : v;
+                    }();
+                    SDL_Color ver_green = { 70, 190, 100, 255 };
+                    SDL_Color ver_red   = { 200, 70, 70, 255 };
+                    std::string launcher_ver_txt = std::string("Launcher version: ") + LAUNCHER_VERSION;
+                    std::string sd_ver_txt = "SD Card version: " + sd_card_ver;
+                    int lvw = 0, lvh = 0, svw = 0, svh = 0;
+                    if (ttf_size_utf8(font_20, launcher_ver_txt.c_str(), &lvw, &lvh) < 0) { lvw = (int)launcher_ver_txt.size() * 10; lvh = 20; }
+                    if (ttf_size_utf8(font_20, sd_ver_txt.c_str(), &svw, &svh) < 0) { svw = (int)sd_ver_txt.size() * 10; svh = 20; }
+                    draw_text(renderer, font_20, launcher_ver_txt, 20 + ssx, g_sh - lvh - 16 + ssy, 18, ver_green, false);
+                    draw_text(renderer, font_20, sd_ver_txt, g_sw - svw - 20 + ssx, g_sh - svh - 16 + ssy, 18, ver_red, false);
+                }
+            } else {
+                // Aggiorna la texture video anche quando non siamo in_games (sul
+                // carosello principale il normale blocco "AGGIORNAMENTO FRAME
+                // VIDEO" sopra non gira, essendo dentro il ramo in_games).
+                if (video_running && video_frame_ready) {
+                    std::lock_guard<std::mutex> lock(video_mutex);
+                    if (!video_frame_buffer.empty() && video_frame_w > 0 && video_frame_h > 0) {
+                        if (video_texture) {
+                            int tw, th; SDL_QueryTexture(video_texture, NULL, NULL, &tw, &th);
+                            if (tw != video_frame_w || th != video_frame_h) {
+                                SDL_DestroyTexture(video_texture); video_texture = nullptr;
+                            }
+                        }
+                        if (!video_texture) {
+                            video_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                SDL_TEXTUREACCESS_STREAMING, video_frame_w, video_frame_h);
+                        }
+                        if (video_texture) {
+                            SDL_UpdateTexture(video_texture, NULL, video_frame_buffer.data(), video_frame_w * 4);
+                        }
+                        video_frame_ready = false;
+                    }
+                }
+                if (video_texture) {
+                    int tw = 0, th = 0;
+                    SDL_QueryTexture(video_texture, NULL, NULL, &tw, &th);
+                    if (tw > 0 && th > 0) {
+                        float sc = std::min((float)g_sw / tw, (float)g_sh / th);
+                        int dw = (int)(tw * sc), dh = (int)(th * sc);
+                        SDL_Rect dst = { (g_sw - dw) / 2, (g_sh - dh) / 2, dw, dh };
+                        SDL_RenderCopy(renderer, video_texture, NULL, &dst);
+                    }
+                }
+                // Fallback screenshot slideshow (no videos found anywhere).
+                if (screensaver_img_tex) {
+                    int tw = 0, th = 0;
+                    SDL_QueryTexture(screensaver_img_tex, NULL, NULL, &tw, &th);
+                    if (tw > 0 && th > 0) {
+                        float sc = std::min((float)g_sw / tw, (float)g_sh / th);
+                        int dw = (int)(tw * sc), dh = (int)(th * sc);
+                        SDL_Rect dst = { (g_sw - dw) / 2, (g_sh - dh) / 2, dw, dh };
+                        SDL_RenderCopy(renderer, screensaver_img_tex, NULL, &dst);
+                    }
+                }
+                if (screensaver_show_info && font_20 && !screensaver_display_name.empty()) {
+                    SDL_Color info_c = { 255, 255, 255, 220 };
+                    draw_text(renderer, font_20, screensaver_display_name, 20, 20, 18, info_c);
+                }
+                if (screensaver_launch_on_a && font_20) {
+                    SDL_Color hint_c = { 255, 255, 255, 220 };
+                    draw_text(renderer, font_20, "A: Play this game", 20, g_sh - 32, 16, hint_c);
+                }
+            }
+        }
         SDL_RenderPresent(renderer); SDL_Delay(16);
+        if (screensaver_active && screensaver_media_mode == 3) SDL_Delay(84); // Blank: nothing animates, idle the CPU (wake-up latency ~0.1 s)
     }
     // Cleanup risorse
 #ifndef CROSS_PLFORM
@@ -8763,32 +11701,11 @@ int main(int, char* argv[]) {
     if (arrow_left_tex) SDL_DestroyTexture(arrow_left_tex);
     if (arrow_right_tex) SDL_DestroyTexture(arrow_right_tex);
     stop_music();
-#ifndef CROSS_PLATFORM
-    // Reset LED allo stato di default all'uscita dal launcher
-    system("echo 0 > /sys/class/leds/key_led1/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led2/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led3/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led4/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led5/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led6/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led7/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led8/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led9/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led10/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led11/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led12/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led13/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led14/brightness 2>/dev/null");
-    system("echo 255 > /sys/class/leds/key_led15/brightness 2>/dev/null");
-    system("echo 255 > /sys/class/leds/key_led16/brightness 2>/dev/null");
-    system("echo 255 > /sys/class/leds/key_led17/brightness 2>/dev/null");
-    system("echo 255 > /sys/class/leds/key_led18/brightness 2>/dev/null");
-    system("echo 255 > /sys/class/leds/key_led19/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led20/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led21/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led22/brightness 2>/dev/null");
-    system("echo 0 > /sys/class/leds/key_led23/brightness 2>/dev/null");
-#endif
+    if (screensaver_img_tex) { SDL_DestroyTexture(screensaver_img_tex); screensaver_img_tex = nullptr; }
+    screensaver_exit_static(); // restore backlight if quitting while the Static screensaver had it dimmed
+    if (screensaver_active) screensaver_leds_restore(); // restore LEDs if quitting while the screensaver had them dimmed
+    screensaver_scan_stop_join(); // stop background screensaver video scan, if still running
+    if (g_update_check_th.joinable()) g_update_check_th.join(); // in case we quit before the boot-time check finished
     preload_stop_join();   // stop background preloader before freeing SDL resources
     clear_surface_cache(); // free preloaded surfaces before SDL_Quit
     SDL_DestroyRenderer(renderer);
