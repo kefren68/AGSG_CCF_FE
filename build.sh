@@ -4,6 +4,7 @@
 # Usage: ./build.sh [clean]
 
 set -e
+set -o pipefail   # a failed compilation must stop the script (before, 'tee' hid the error and an OLD binary was reported as a successful build)
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCKER_IMAGE="gamestation-sdk-armhf:latest"
@@ -23,7 +24,7 @@ fi
 # Build
 BUILD_TS="$(date '+%Y-%m-%d %H:%M:%S')"
 
-sudo docker run --rm -v "$PROJECT_DIR":/build "$DOCKER_IMAGE" \
+if ! sudo docker run --rm -v "$PROJECT_DIR":/build "$DOCKER_IMAGE" \
   bash -c "cd /build && \
     arm-linux-gnueabihf-g++ $SOURCE_FILE -o $OUTPUT_BINARY \
     \"-DBUILD_TIMESTAMP=\\\"$BUILD_TS\\\"\" \
@@ -35,7 +36,11 @@ sudo docker run --rm -v "$PROJECT_DIR":/build "$DOCKER_IMAGE" \
     -lm -lz -lpthread \
     -O3 -ffast-math -flto -fomit-frame-pointer -funroll-loops \
     -Wall -Wextra -std=c++11" \
-  2>&1 | tee build.log
+  2>&1 | tee build.log; then
+    echo ""
+    echo "❌ COMPILATION FAILED - the ARM binary was NOT updated. See the 'error:' lines above (or build.log)."
+    exit 1
+fi
 
 # Verify binary
 if [ -f "$PROJECT_DIR/$OUTPUT_BINARY" ]; then
