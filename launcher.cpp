@@ -125,6 +125,7 @@ bool show_battery     = true;
 bool show_battery_percent = false;
 bool show_clock       = false;
 int  clock_format     = 0;   // 0=24H, 1=12H AM/PM
+int  date_format      = 0;   // 0=MM/DD/YYYY, 1=DD/MM/YYYY
 int  clock_tz_index   = 0;   // indice in clock_tz_list (0=System)
 static const int clock_tz_count = 34;
 bool show_date        = false;
@@ -1008,6 +1009,7 @@ void save_options_settings() {
     f << "search_direct_launch="  << (search_direct_launch ? 1 : 0) << "\n";
     f << "auto_check_updates="    << (auto_check_updates   ? 1 : 0) << "\n";
     f << "clock_format="          << clock_format          << "\n";
+    f << "date_format="           << date_format           << "\n";
     f << "clock_tz_index="        << clock_tz_index        << "\n";
     f << "screensaver_enabled="   << (screensaver_enabled  ? 1 : 0) << "\n";
     f << "screensaver_wait_sec="  << screensaver_wait_sec  << "\n";
@@ -1065,6 +1067,9 @@ void load_options_settings() {
         else if (line.rfind("auto_check_updates=",    0) == 0) auto_check_updates    = line.substr(19) != "0";
         else if (line.rfind("clock_format=",          0) == 0) {
             try { int v = std::stoi(line.substr(13)); clock_format   = (v == 0 || v == 1) ? v : 0; } catch (...) {}
+        }
+        else if (line.rfind("date_format=",           0) == 0) {
+            try { int v = std::stoi(line.substr(12)); date_format    = (v == 0 || v == 1) ? v : 0; } catch (...) {}
         }
         else if (line.rfind("clock_tz_index=",        0) == 0) {
             try { int v = std::stoi(line.substr(15)); clock_tz_index = (v >= 0 && v < clock_tz_count) ? v : 0; } catch (...) {}
@@ -1882,13 +1887,13 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
         {"Show battery icon",           &show_battery},
         {"Show battery %",              &show_battery_percent},
         {"Show time",                   &show_clock},
-        {"Show date (MM/DD/YYYY)",      &show_date},
+        {"Show date",                   &show_date},
         {"Show system name (carousel)", &show_system_name},
         {"Show help bar",               &show_help_bar},
         {"Show system logo (list)",     &show_system_logo},
         {"Screensaver enabled",         &screensaver_enabled},
     };
-    const int disp_count = 13; // 9 bool + 2 cycle (clock format, timezone) + 2 cycle (screensaver wait, screensaver video duration)
+    const int disp_count = 14; // 9 bool + 3 cycle (clock format, date format, timezone) + 2 cycle (screensaver wait, screensaver video duration)
     int disp_sel = 0, disp_scroll = 0;
 
     // Voci tab OPTIONS
@@ -2103,17 +2108,19 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                         if (disp_sel >= disp_scroll + max_menu_visible) disp_scroll = disp_sel - max_menu_visible + 1;
                         play_sound(s_click);
                         next_input = SDL_GetTicks() + 150;
-                    } else if (btn == 1 || ((disp_sel == 4 || disp_sel == 5 || disp_sel == 11 || disp_sel == 12) && btn == 31)) { // A o RIGHT sui cycle items
+                    } else if (btn == 1 || ((disp_sel == 4 || disp_sel == 5 || disp_sel == 6 || disp_sel == 12 || disp_sel == 13) && btn == 31)) { // A o RIGHT sui cycle items
                         if (disp_sel == 4) {
                             clock_format = (clock_format + 1) % 2;
                         } else if (disp_sel == 5) {
+                            date_format = (date_format + 1) % 2;
+                        } else if (disp_sel == 6) {
                             clock_tz_index = (clock_tz_index + 1) % clock_tz_count;
-                        } else if (disp_sel == 11) {
-                            screensaver_wait_sec = screensaver_cycle_val(screensaver_wait_vals, screensaver_wait_n, screensaver_wait_sec, 1);
                         } else if (disp_sel == 12) {
+                            screensaver_wait_sec = screensaver_cycle_val(screensaver_wait_vals, screensaver_wait_n, screensaver_wait_sec, 1);
+                        } else if (disp_sel == 13) {
                             screensaver_video_duration_sec = screensaver_cycle_val(screensaver_dur_vals, screensaver_dur_n, screensaver_video_duration_sec, 1);
                         } else {
-                            bool* flag = (disp_sel < 4) ? disp_items[disp_sel].flag : disp_items[disp_sel - 2].flag;
+                            bool* flag = (disp_sel < 4) ? disp_items[disp_sel].flag : disp_items[disp_sel - 3].flag;
                             *flag = !*flag;
                             // Appena abilitato: avvia subito la scansione dei video in
                             // background (altrimenti il pool resterebbe vuoto fino al
@@ -2123,14 +2130,16 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                         play_sound(s_click);
                         save_options_settings();
                         next_input = SDL_GetTicks() + 200;
-                    } else if ((disp_sel == 4 || disp_sel == 5 || disp_sel == 11 || disp_sel == 12) && btn == 28) { // LEFT sui cycle items: cicla indietro
+                    } else if ((disp_sel == 4 || disp_sel == 5 || disp_sel == 6 || disp_sel == 12 || disp_sel == 13) && btn == 28) { // LEFT sui cycle items: cicla indietro
                         if (disp_sel == 4) {
                             clock_format = (clock_format + 1) % 2;
                         } else if (disp_sel == 5) {
+                            date_format = (date_format + 1) % 2;
+                        } else if (disp_sel == 6) {
                             clock_tz_index = (clock_tz_index - 1 + clock_tz_count) % clock_tz_count;
-                        } else if (disp_sel == 11) {
-                            screensaver_wait_sec = screensaver_cycle_val(screensaver_wait_vals, screensaver_wait_n, screensaver_wait_sec, -1);
                         } else if (disp_sel == 12) {
+                            screensaver_wait_sec = screensaver_cycle_val(screensaver_wait_vals, screensaver_wait_n, screensaver_wait_sec, -1);
+                        } else if (disp_sel == 13) {
                             screensaver_video_duration_sec = screensaver_cycle_val(screensaver_dur_vals, screensaver_dur_n, screensaver_video_duration_sec, -1);
                         }
                         play_sound(s_click);
@@ -2407,14 +2416,15 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                     SDL_RenderFillRect(renderer, &hl);
                 }
                 SDL_Color lc = (i == disp_sel) ? theme_cfg.menu_item_selected : theme_cfg.menu_item_normal;
-                // Ordine: 0-3 bool, 4=Time format, 5=Timezone, 6-10 bool (disp_items[i-2]),
-                // 11=Screensaver wait, 12=Screensaver video duration
+                // Ordine: 0-3 bool, 4=Time format, 5=Date format, 6=Timezone, 7-11 bool (disp_items[i-3]),
+                // 12=Screensaver wait, 13=Screensaver video duration
                 const char* row_label = (i < 4)   ? disp_items[i].label
                                       : (i == 4)   ? "Time format"
-                                      : (i == 5)   ? "Timezone"
-                                      : (i == 11)  ? "Screensaver wait time"
-                                      : (i == 12)  ? "Screensaver video duration"
-                                      :              disp_items[i - 2].label;
+                                      : (i == 5)   ? "Date format"
+                                      : (i == 6)   ? "Timezone"
+                                      : (i == 12)  ? "Screensaver wait time"
+                                      : (i == 13)  ? "Screensaver video duration"
+                                      :              disp_items[i - 3].label;
                 if (f22) {
                     SDL_Surface* s = ttf_render_text_blended(f22, row_label, lc);
                     if (s) {
@@ -2435,19 +2445,22 @@ bool show_theme_selector(SDL_Renderer* renderer, const std::string& font_path,
                     badge_str_s = (clock_format == 0) ? "24H" : "12H AM/PM";
                 } else if (i == 5) {
                     badge_col = theme_cfg.menu_badge_on;
+                    badge_str_s = (date_format == 0) ? "MM/DD/YYYY" : "DD/MM/YYYY";
+                } else if (i == 6) {
+                    badge_col = theme_cfg.menu_badge_on;
                     const char* tz = clock_tz_name(clock_tz_index);
                     const char* slash = strrchr(tz, '/');
                     badge_str_s = slash ? (slash + 1) : tz;
-                } else if (i == 11) {
+                } else if (i == 12) {
                     badge_col = (screensaver_wait_sec < 0) ? theme_cfg.menu_badge_off : theme_cfg.menu_badge_on;
                     if (screensaver_wait_sec < 0) badge_str_s = "OFF";
                     else if (screensaver_wait_sec < 60) badge_str_s = std::to_string(screensaver_wait_sec) + "s";
                     else badge_str_s = std::to_string(screensaver_wait_sec / 60) + "min";
-                } else if (i == 12) {
+                } else if (i == 13) {
                     badge_col = theme_cfg.menu_badge_on;
                     badge_str_s = std::to_string(screensaver_video_duration_sec) + "s";
                 } else {
-                    bool* flag = (i < 4) ? disp_items[i].flag : disp_items[i - 2].flag;
+                    bool* flag = (i < 4) ? disp_items[i].flag : disp_items[i - 3].flag;
                     bool val = *flag;
                     badge_col = val ? theme_cfg.menu_badge_on : theme_cfg.menu_badge_off;
                     badge_str_s = val ? "ON" : "OFF";
@@ -11310,7 +11323,7 @@ int main(int, char* argv[]) {
             }
             if (show_date) {
                 char date_buf[16];
-                strftime(date_buf, sizeof(date_buf), "%m/%d/%Y", clk_tm);
+                strftime(date_buf, sizeof(date_buf), (date_format == 1) ? "%d/%m/%Y" : "%m/%d/%Y", clk_tm);
                 hud_date_str = date_buf;
                 int date_th = 0;
                 if (ttf_size_utf8(font_16, hud_date_str.c_str(), &hud_date_tw, &date_th) < 0)
@@ -11565,7 +11578,7 @@ int main(int, char* argv[]) {
                     int date_bottom_y = g_sh / 2 + ssy + th / 2 + 16;
                     if (font_20) {
                         char dbuf[16];
-                        strftime(dbuf, sizeof(dbuf), "%m/%d/%Y", ss_tm);
+                        strftime(dbuf, sizeof(dbuf), (date_format == 1) ? "%d/%m/%Y" : "%m/%d/%Y", ss_tm);
                         int dw = 0, dh = 0;
                         if (ttf_size_utf8(font_20, dbuf, &dw, &dh) < 0) { dw = (int)strlen(dbuf) * 10; dh = 20; }
                         draw_text(renderer, font_20, dbuf, g_sw / 2 - dw / 2 + ssx, date_bottom_y, 18, clock_c, false);
