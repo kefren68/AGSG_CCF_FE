@@ -243,7 +243,8 @@ SELECT menu (press SELECT in the carousel):
     Battery icon     Show/hide the battery status icon.
     Battery %        Show battery percentage next to the icon.
     Clock            Show current time (HH:MM) in the HUD.
-    Date             Show current date (MM/DD/YYYY) in the HUD.
+    Date             Show current date in the HUD.
+    Date format      Choose MM/DD/YYYY (default) or DD/MM/YYYY for the HUD and screensaver.
     System Name      Show the system name in the carousel.
     Help Bar         Show the button-hint bar at the bottom.
     System Logo      Show the system logo in the game list.
